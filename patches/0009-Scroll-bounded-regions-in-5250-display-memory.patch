@@ -1,0 +1,271 @@
+From f4f92181c905832d155761ded76b2924ef4d59ea Mon Sep 17 00:00:00 2001
+From: 13e7h4x <28906286+13e7h4x@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 17:15:20 -0500
+Subject: [PATCH] Scroll bounded regions in 5250 display memory
+
+---
+ 5250_terminal.py            | 54 +++++++++++++++++++++
+ 5250enhanced.terminfo       |  1 +
+ docs/PERFORMANCE.md         | 45 +++++++++++++++---
+ tests/test_scroll_region.py | 95 +++++++++++++++++++++++++++++++++++++
+ 4 files changed, 188 insertions(+), 7 deletions(-)
+ create mode 100644 tests/test_scroll_region.py
+
+diff --git a/5250_terminal.py b/5250_terminal.py
+index 882adb9..3eef552 100644
+--- a/5250_terminal.py
++++ b/5250_terminal.py
+@@ -2633,6 +2633,7 @@ class VT52_to_5250():
+         self.selectionOwner = None
+         self.pointerPending = False
+         self.fields = Fields()
++        self.scroll_region = None
+         self.reference = self.address = self.register = 0
+         self.cursorX = 0
+         self.cursorY = 0
+@@ -2685,6 +2686,7 @@ class VT52_to_5250():
+         self.selectionOwner = None
+         self.pointerPending = False
+         self.fields = Fields()
++        self.scroll_region = None
+         self.reference = self.address = self.register = 0
+         self.cursorX = 0
+         self.cursorY = 0
+@@ -2836,6 +2838,8 @@ class VT52_to_5250():
+                     del stringArray[:end + 1]
+                     if final == ord('m') and len(params) <= 64:
+                         self.fields.sgr(params)
++                    elif final == ord('r'):
++                        self.set_scroll_region(params)
+                     elif final == ord('J') and params == b'2':
+                         self.ESC_E()
+                     continue
+@@ -3939,7 +3943,54 @@ class VT52_to_5250():
+             self.EOQ()
+         return
+ 
++    def set_scroll_region(self, params):
++        """DECSTBM uses inclusive, one-based rows. Ignore malformed controls."""
++        parts = params.split(b';')
++        if len(parts) > 2 or any(v and (len(v) > 2 or not v.isdigit()) for v in parts):
++            return
++        top = int(parts[0] or 0) or 1
++        bottom = (int(parts[1] or 0) if len(parts) == 2 else 0) or 24
++        if 1 <= top < bottom <= 24:
++            self.scroll_region = None if (top, bottom) == (1, 24) else (top - 1, bottom - 1)
++            self.ESC_Y(0, 0)
++
++    def region_index(self, reverse=False):
++        """Scroll the margins in terminal memory, preserving the other rows."""
++        top, bottom = self.scroll_region
++        row, col = self.cursorX, self.cursorY
++        if self.cursorInPreviousLine:
++            row, col = (23 if self.newlinePending else max(0, row - 1)), 79
++        if row != (top if reverse else bottom):
++            # A cursor outside the margins must not scroll the full display.
++            self.ESC_Y(max(0, min(23, row + (-1 if reverse else 1))), col)
++            return
++
++        # Copy backwards for reverse index so the source survives overlap.
++        if reverse:
++            first, last = bottom * 80 - 1, top * 80
++            target, exposed = (bottom + 1) * 80 - 1, top
++        else:
++            first, last = (top + 1) * 80, (bottom + 1) * 80 - 1
++            target, exposed = top * 80, bottom
++
++        def load(command, position):
++            self.transmitCommand(command, self.destinationAddr, position.to_bytes(2, 'big'))
++
++        load(LOAD_REFERENCE_COUNTER, target)
++        load(LOAD_ADDRESS_COUNTER, first)
++        load(LOAD_CURSOR_REGISTER, last)
++        self.transmitCommand(MOVE_DATA, self.destinationAddr, [])
++        self.EOQ()
++        load(LOAD_ADDRESS_COUNTER, exposed * 80)
++        load(LOAD_REFERENCE_COUNTER, exposed * 80 + 79)
++        self.transmitCommand(CLEAR, self.destinationAddr, [])
++        self.EOQ()
++        self.ESC_Y(row, col)
++
+     def LF(self):
++        if self.scroll_region is not None:
++            self.region_index()
++            return
+         # Line feed 	Line feed.
+         if (self.cursorX == 23):
+             # Last line
+@@ -4024,6 +4075,9 @@ class VT52_to_5250():
+         return
+ 
+     def ESC_I(self):
++        if self.scroll_region is not None:
++            self.region_index(reverse=True)
++            return
+         # Cursor up and insert 	Move cursor one line upwards and scroll.
+         if (self.cursorX == 0):
+             self.ESC_L()
+diff --git a/5250enhanced.terminfo b/5250enhanced.terminfo
+index b7310a7..4e3fafc 100644
+--- a/5250enhanced.terminfo
++++ b/5250enhanced.terminfo
+@@ -13,4 +13,5 @@
+     kf21=\E[20;2~, kf22=\E[21;2~, kf23=\E[23;2~, kf24=\E[24;2~,
+     bold=\E[1m, rev=\E[7m, sgr0=\E[0m,
+     smso=\E[7m, rmso=\E[27m, smul=\E[4m, rmul=\E[24m,
++    csr=\E[%i%p1%d;%p2%dr,
+     use=vt52,
+diff --git a/docs/PERFORMANCE.md b/docs/PERFORMANCE.md
+index 8b0519f..8337eb4 100644
+--- a/docs/PERFORMANCE.md
++++ b/docs/PERFORMANCE.md
+@@ -60,10 +60,41 @@ affects the selected station until the bridge restarts. To restore the prior
+ 10 ms pace, use `pollinterval 10000`; persist it by editing the ignored
+ terminal definition in `.local/console.env` and restarting the bridge.
+ 
+-## Remaining opportunities
+-
+-Larger protocol-safe write batches, fewer redundant cursor commands, and
+-coalescing repeated application redraws may improve performance further.
+-They need separate buffer-boundary and screen-correctness checks. The current
+-change keeps the existing ten-character write limit and terminal command
+-ordering.
++## Scrolling part of the screen
++
++The enhanced terminfo entry advertises a scroll region (`csr`). A program
++such as tmux can set the top and bottom rows, position the cursor at the edge
++and issue an index or reverse index. The bridge moves the surviving lines
++in display memory using MOVE DATA and clears only the newly exposed row.
++It moves the blank-cell and style maps in the same direction. Normal
++full-screen scrolling resumes when tmux restores the full margins.
++
++For an application with 22 output rows and two fixed rows, a one-line scroll
++can now leave rows 23 and 24 intact. This requires the updated bridge and
++the matching terminfo entry. Restarting the managed console runs `tic` and
++loads both. Save your work first, as restarting signs out all screens.
++
++The managed default remains 5 ms. Faster experimental polling showed
++occasional synchronization errors. This patch changes neither the polling
++schedule nor the ten-character limit for data writes.
++
++## Measured on a physical IBM 3486
++
++Synthetic tmux and curses workloads at fixed 5 ms polling gave these
++results. The streaming and typing rows include the compact client's
++redraw scheduling changes. The clock ran from injecting input into tmux
++through the last observed busy or queued command. It excludes keyboard
++scanning, CRT response and model inference.
++
++| Operation | Before | Updated | Samples per build |
++|---|---:|---:|---:|
++| One-line scroll within 22 rows | 1,272 ms | 192 ms | 3 |
++| Typed character | 76 ms | 16 ms | 14 |
++| Forty lines arriving over one second | 9.75 s | 1.87 s | 2 |
++| Dense 22-row replacement | 1.08 s | 1.07 s | 1 |
++
++Times are medians except for the single dense replacement. Different
++workloads can produce different results. Firmware timing warnings and
++occasional sync errors occurred on both builds. No terminal disconnect
++was observed during the timed runs. The changes reduce redundant work
++and do not address the underlying link timing issue.
+diff --git a/tests/test_scroll_region.py b/tests/test_scroll_region.py
+new file mode 100644
+index 0000000..431e1ca
+--- /dev/null
++++ b/tests/test_scroll_region.py
+@@ -0,0 +1,95 @@
++"""Exercise the wire commands with synthetic 80x24 screen memory."""
++import unittest
++from unittest.mock import patch
++
++from test_console_fixes import bridge
++
++
++class ScrollRegion(unittest.TestCase):
++    def setUp(self):
++        self.term = bridge.VT52_to_5250(0, 'ENHANCED_US_PC', 5000, 'cp037', False, True)
++        self.cells = bytearray(1920)
++        self.address = self.reference = self.cursor = 0
++        self.moves = self.writes = 0
++        mock = patch.object(self.term, 'transmitCommandOrPoll', self.emit)
++        mock.start()
++        self.addCleanup(mock.stop)
++        end = patch.object(self.term, 'endOfCommandSequence')
++        end.start()
++        self.addCleanup(end.stop)
++        self.term.ESC_E()
++        for row in range(24):
++            self.term.ESC_Y(row, 0)
++            self.term.txStringWithEscapeChars(' ROW %02d' % row)
++        self.before = self.rows()
++        self.writes = 0
++
++    def rows(self):
++        return [bytes(self.cells[i:i + 80]) for i in range(0, 1920, 80)]
++
++    def emit(self, cmd, station, data, poll):
++        if cmd == bridge.LOAD_ADDRESS_COUNTER:
++            self.address = int.from_bytes(data, 'big')
++        elif cmd == bridge.LOAD_REFERENCE_COUNTER:
++            self.reference = int.from_bytes(data, 'big')
++        elif cmd == bridge.LOAD_CURSOR_REGISTER:
++            self.cursor = int.from_bytes(data, 'big')
++        elif cmd == bridge.WRITE_DATA_LOAD_CURSOR:
++            for byte in data[1:]:
++                self.cells[self.address] = byte
++                self.address = (self.address + 1) % 1920
++                self.writes += 1
++            self.cursor = self.address
++        elif cmd == bridge.CLEAR:
++            length = self.reference - self.address + 1
++            self.cells[self.address:self.reference + 1] = bytes([64]) * length
++        elif cmd == bridge.MOVE_DATA:
++            step = 1 if self.address <= self.cursor else -1
++            for off in range(0, self.cursor - self.address + step, step):
++                self.cells[self.reference + off] = self.cells[self.address + off]
++            self.moves += 1
++
++    def test_forward_scroll_keeps_draft_and_status(self):
++        write = self.term.txStringWithEscapeChars
++        for part in ('\033[1;', '22r\033Y', '5 ', '\n'):
++            write(part)
++        self.assertEqual(self.rows(), self.before[1:22] + [b'@' * 80] + self.before[22:])
++        self.assertEqual((self.moves, self.writes), (1, 0))
++        self.assertEqual((self.address, self.cursor), (1680, 1680))
++        write('\033[1;24r')
++        self.assertIsNone(self.term.scroll_region)
++        self.assertEqual((self.address, self.cursor), (0, 0))
++
++    def test_reverse_and_nonzero_top_preserve_cursor_and_attributes(self):
++        t = self.term
++        t.ESC_Y(5, 10)
++        t.txStringWithEscapeChars(' \033[1mHELLO\033[m ')
++        original = self.rows()
++        t.txStringWithEscapeChars('\033[4;20r')
++        t.ESC_Y(3, 13)
++        t.txStringWithEscapeChars('\033I')
++        self.assertEqual(self.rows(), original[:3] + [b'@' * 80] + original[3:19] + original[20:])
++        self.assertEqual((self.address, self.cursor), (253, 253))
++        self.assertEqual(t.fields.markers, {490: 0x22, 496: 0x20})
++        t.ESC_Y(19, 13)
++        t.txStringWithEscapeChars('\n')
++        self.assertEqual(t.fields.markers, {410: 0x22, 416: 0x20})
++        self.assertEqual(self.moves, 2)
++
++    def test_bounds_split_controls_and_reset(self):
++        t = self.term
++        t.txStringWithEscapeChars('\033[2;23r')
++        for invalid in ('9;2', '1;25', '23;23', '-1;2', '1;2;3', '1;99999'):
++            t.txStringWithEscapeChars('\033[' + invalid + 'r')
++            self.assertEqual(t.scroll_region, (1, 22))
++        t.ESC_Y(23, 1)
++        t.LF()
++        t.ESC_Y(0, 7)
++        t.ESC_I()
++        self.assertEqual(self.rows(), self.before)
++        t.txStringWithEscapeChars('\033[r')
++        self.assertIsNone(t.scroll_region)
++        t.txStringWithEscapeChars('\033[;22r')
++        self.assertEqual(t.scroll_region, (0, 21))
++        t.reset()
++        self.assertIsNone(t.scroll_region)
