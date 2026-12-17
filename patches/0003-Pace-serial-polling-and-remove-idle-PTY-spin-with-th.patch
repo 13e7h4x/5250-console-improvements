@@ -1,0 +1,418 @@
+From ab8f74b220704bc9e13c81e29251eb8a8eafee08 Mon Sep 17 00:00:00 2001
+From: 13e7h4x <28906286+13e7h4x@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:05:21 -0500
+Subject: [PATCH 3/7] Pace serial polling and remove idle PTY spin, with
+ throughput measurements
+
+
+diff --git a/5250_terminal.py b/5250_terminal.py
+index 2241f08b925c33ccd453fde2ff40e0fbde159033..bc6f721b9c36ec5f511fc915d325efe5d5fe14e4 100644
+--- a/5250_terminal.py
++++ b/5250_terminal.py
+@@ -1361,17 +1361,25 @@ class Interceptor(object):
+         '''
+         assert self.master_fd is not None
+         master_fd = self.master_fd
++        read_fds = [master_fd]
++        if not disableInputCapture:
++            read_fds.append(pty.STDIN_FILENO)
+         time.sleep(1)
+         while 1:
+             try:
+                 rfds, wfds, xfds = select.select(
+-                    [master_fd, pty.STDIN_FILENO], [], [])
++                    read_fds, [], [])
+             except select.error as e:
+                 if e[0] == 4:   # Interrupted system call.
+                     continue
+             # Read data from shell if it is available and there aren't many
+             # pending commands in queue (flow control)
+             q_size = outputCommandQueue[self.term.getStationAddress()].qsize()
++            if master_fd in rfds and (q_size >= COMMAND_QUEUE_MAX_PENDING or
++                                     not self.term.getInitialized()):
++                # A readable PTY stays readable while downstream is full.
++                # Yield rather than spinning until the serial writer catches up.
++                time.sleep(.001)
+             if master_fd in rfds and (q_size < COMMAND_QUEUE_MAX_PENDING) and \
+                     self.term.getInitialized():
+                 try:
+@@ -1663,6 +1671,7 @@ class SerialPortControl:
+ 
+         lastmicros = [None] * 7
+         lastmicrosresponse  = [None] * 7
++        single_terminal = sum(t is not None for t in term) == 1
+         # Repeat forever
+         while True:
+ 
+@@ -1681,6 +1690,11 @@ class SerialPortControl:
+                     actmicros = int(round(time.time_ns() / 1000));
+ 
+                     if actmicros < lastmicros[terminal.getStationAddress()] + terminal.getPollDelayUs():
++                        if single_terminal:
++                            # Yield the CPU while waiting. Busy-spinning here
++                            # competes with the PTY reader for Python's GIL.
++                            time.sleep((lastmicros[terminal.getStationAddress()] +
++                                        terminal.getPollDelayUs() - actmicros) / 1000000)
+                         continue
+                     lastmicros[terminal.getStationAddress()] = actmicros
+ 
+@@ -2378,6 +2392,31 @@ class MyPrompt(cmd.Cmd):
+         self.stdout.write(json.dumps(debugLog.snapshot(), sort_keys=True) + "\n")
+         self.stdout.flush()
+ 
++    def do_pollinterval(self, inp):
++        """Set this station's runtime polling interval, in microseconds."""
++        try:
++            interval = int(inp)
++            if not 2000 <= interval <= 1000000:
++                raise ValueError
++        except ValueError:
++            self.stdout.write('Use an integer from 2000 to 1000000 microseconds.\n')
++            return
++        term[cmd.Cmd.activeTerminal].pollDelayUs = interval
++        self.stdout.write('Polling interval updated.\n')
++        self.stdout.flush()
++
++    def do_performance(self, inp):
++        """Show scheduling and queue sizes without screen or input content."""
++        address = cmd.Cmd.activeTerminal
++        snapshot = {
++            'poll_interval_us': term[address].getPollDelayUs(),
++            'pending_command_entries': outputCommandQueue[address].qsize(),
++            'pending_poll_entries': outputQueue[address].qsize(),
++            'terminal_busy': bool(term[address].getBusy()),
++        }
++        self.stdout.write(json.dumps(snapshot, sort_keys=True) + '\n')
++        self.stdout.flush()
++
+     def do_python(self, _):
+         """Enter a Python interpreter (read-eval-print loop).
+ 
+diff --git a/docs/PERFORMANCE.md b/docs/PERFORMANCE.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..8b0519fbab55502cb6d7f1779c9002c0bd523fe6
+--- /dev/null
++++ b/docs/PERFORMANCE.md
+@@ -0,0 +1,69 @@
++# Display update performance
++
++## Changes verified December 16, 2026
++
++The console previously paced command progress at 10 ms and sent ordinary
++text in blocks of at most ten characters. A 1,600-character write therefore
++required 160 blocks and about 1.61 seconds. This is host-to-display update
++latency, distinct from the CRT's scan frequency.
++
++The managed Enhanced console now defaults to a 5 ms polling interval. Its
++ignored machine configuration was updated to match. Other keyboard presets
++and the original Teensy firmware remain unchanged.
++
++Two host busy loops were also corrected:
++
++- The single-station serial scheduler sleeps until the next permitted poll
++  instead of repeatedly checking the clock while competing for Python's GIL.
++- The daemon's PTY reader excludes disabled standard input from its readiness
++  set, and yields briefly when the downstream command queue is full. A null
++  standard input was otherwise permanently readable, causing an idle spin.
++
++## Measurements
++
++Tests wrote a synthetic 1,600-character pattern in a temporary display window
++and measured the time until the bridge command queue drained and the terminal
++was no longer marked busy. This measures software/command progress; it is not
++an optical measurement of when the last character becomes visible.
++
++| Poll interval | Three transfer times, seconds | Outcome |
++|---|---|---|
++| 10 ms | 1.608, 1.609, 1.608 | Original scheduling baseline |
++| 5 ms | 0.808, 0.809, 0.808 | About twice the throughput |
++| 2 ms | 0.656, 0.665, 0.660 | Diminishing returns; not retained |
++| 5 ms, final build | 0.808, 0.812, 0.807 | Selected configuration |
++
++Observed bridge CPU use fell from 97% of one core to about 1.4% after both
++busy-loop fixes. These are short samples, not a guarantee for every workload.
++The final transfer test drained both queues, returned terminal status, and
++produced no synchronization errors. Firmware sampling-time warnings still
++occurred. Earlier faster-interval trials also showed occasional synchronization
++warnings; the underlying firmware timing issue is not resolved.
++
++Eleven Linux tests passed at the performance checkpoint, including daemon readiness/backpressure regression
++coverage, bounded poll tuning, input behavior, function keys, and privacy
++checks. No terminal input, screen transcript, or device identity is retained
++by the performance controls.
++
++## Runtime controls and rollback
++
++On the local console control socket:
++
++```text
++performance
++pollinterval 5000
++```
++
++`performance` returns only numeric/boolean queue and scheduling state.
++`pollinterval` accepts integer microseconds from 2000 through 1000000 and
++affects the selected station until the bridge restarts. To restore the prior
++10 ms pace, use `pollinterval 10000`; persist it by editing the ignored
++terminal definition in `.local/console.env` and restarting the bridge.
++
++## Remaining opportunities
++
++Larger protocol-safe write batches, fewer redundant cursor commands, and
++coalescing repeated application redraws may improve performance further.
++They need separate buffer-boundary and screen-correctness checks. The current
++change keeps the existing ten-character write limit and terminal command
++ordering.
+diff --git a/scripts/profile-tui-output.py b/scripts/profile-tui-output.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..36e3e583e9ecef6103627d622ab433fedab5d545
+--- /dev/null
++++ b/scripts/profile-tui-output.py
+@@ -0,0 +1,60 @@
++#!/usr/bin/env python3
++"""Temporary tmux output observer: stores aggregate operation counts only."""
++import argparse
++import json
++import os
++from pathlib import Path
++import select
++import signal
++import sys
++import time
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++from tui_output_metrics import OutputMetrics
++
++
++def main():
++    parser = argparse.ArgumentParser()
++    parser.add_argument('destination', type=Path)
++    parser.add_argument('--duration', type=float, default=600)
++    args = parser.parse_args()
++    os.umask(0o077)
++    metrics = OutputMetrics()
++    running = True
++
++    def stop(*_):
++        nonlocal running
++        running = False
++
++    signal.signal(signal.SIGTERM, stop)
++    signal.signal(signal.SIGINT, stop)
++    start = time.monotonic()
++    deadline = start + args.duration
++    last_flush = 0
++
++    def flush(active):
++        snapshot = metrics.snapshot()
++        snapshot['active'] = active
++        snapshot['elapsed_seconds'] = round(time.monotonic() - start, 1)
++        temporary = args.destination.with_suffix('.tmp')
++        temporary.write_text(json.dumps(snapshot, sort_keys=True) + '\n')
++        temporary.replace(args.destination)
++
++    try:
++        while running and time.monotonic() < deadline:
++            ready, _, _ = select.select([sys.stdin.buffer], [], [], .2)
++            if ready:
++                data = os.read(sys.stdin.fileno(), 65536)
++                if not data:
++                    break
++                metrics.feed(data)
++                del data
++            if time.monotonic() - last_flush >= 1:
++                flush(True)
++                last_flush = time.monotonic()
++    finally:
++        flush(False)
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/tests/test_console_fixes.py b/tests/test_console_fixes.py
+index a93958eaec4bac7b1a896a70ee90a5a6b0dfcc55..e7186ceeba13f1498bb11f61311e989f6c48576d 100644
+--- a/tests/test_console_fixes.py
++++ b/tests/test_console_fixes.py
+@@ -7,6 +7,8 @@ from pathlib import Path
+ import sys
+ import subprocess
+ import tempfile
++import queue
++from unittest.mock import patch
+ import unittest
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+@@ -22,6 +24,46 @@ check_spec.loader.exec_module(privacy_check)
+ 
+ 
+ class ConsoleFixes(unittest.TestCase):
++    def test_daemon_pty_wait_ignores_disabled_stdin_and_yields_when_full(self):
++        class StopLoop(Exception):
++            pass
++        terminal = bridge.VT52_to_5250(0, 'ENHANCED_US_PC', 10000, 'cp037', False, True)
++        terminal.setInitialized(1)
++        commands = queue.Queue()
++        for _ in range(bridge.COMMAND_QUEUE_MAX_PENDING):
++            commands.put('synthetic')
++        with patch.multiple(bridge, create=True, disableInputCapture=True,
++                            outputCommandQueue=[commands]):
++            interceptor = bridge.Interceptor(terminal, 0)
++            interceptor.master_fd = 123
++            with patch.object(bridge.select, 'select', side_effect=[([123], [], []), StopLoop]) as select_mock, \
++                 patch.object(bridge.time, 'sleep') as sleep_mock:
++                with self.assertRaises(StopLoop):
++                    interceptor._copy()
++                self.assertEqual(select_mock.call_args_list[0].args, ([123], [], []))
++                self.assertTrue(any(call.args == (.001,) for call in sleep_mock.call_args_list))
++
++    def test_poll_tuning_is_bounded_and_reports_only_numeric_state(self):
++        terminal = bridge.VT52_to_5250(0, 'ENHANCED_US_PC', 10000, 'cp037', False, True)
++        commands = queue.Queue()
++        commands.put('SYNTHETIC_PRIVATE_PAYLOAD')
++        stream = io.StringIO()
++        with patch.multiple(bridge, create=True, term=[terminal], defaultActiveTerminal=0,
++                            outputCommandQueue=[commands], outputQueue=[queue.Queue()]):
++            prompt = bridge.MyPrompt(stream)
++            for invalid in ('0', '-1', '1999', '1000001', 'invalid'):
++                prompt.do_pollinterval(invalid)
++                self.assertEqual(terminal.getPollDelayUs(), 10000)
++            prompt.do_pollinterval('5000')
++            self.assertEqual(terminal.getPollDelayUs(), 5000)
++            stream.seek(0)
++            stream.truncate()
++            prompt.do_performance('')
++            snapshot = json.loads(stream.getvalue())
++            self.assertEqual(snapshot['poll_interval_us'], 5000)
++            self.assertEqual(snapshot['pending_command_entries'], 1)
++            self.assertNotIn('SYNTHETIC_PRIVATE_PAYLOAD', stream.getvalue())
++
+     def test_function_keys_match_compiled_terminfo_with_caps_and_both_shifts(self):
+         class Sink:
+             def __init__(self): self.values = []
+diff --git a/tests/test_tui_output_metrics.py b/tests/test_tui_output_metrics.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..bfbd2f043d55552f3cdec83c7c9e2e54877b7a38
+--- /dev/null
++++ b/tests/test_tui_output_metrics.py
+@@ -0,0 +1,29 @@
++import json
++from pathlib import Path
++import sys
++import unittest
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++from tui_output_metrics import OutputMetrics
++
++
++class TuiOutputMetrics(unittest.TestCase):
++    def test_split_controls_and_private_text_are_never_retained(self):
++        metrics = OutputMetrics()
++        private = 'SYNTHETIC_PRIVATE_PAYLOAD'
++        for data in (b'\x1b[', b'2J\x1b[4;5H', private.encode(),
++                     b'\x1b[0K\x1b[1;24r\x1b[?25l\x1b[0m\x07',
++                     b'\x1b]0;' + private.encode(), b'\x1b', b'\\',
++                     b'\x1bP' + private.encode() + b'\x1b\\'):
++            metrics.feed(data)
++        result = metrics.snapshot()
++        for key in ('erase_display', 'clear_entire_display', 'erase_line', 'cursor_commands',
++                    'scroll_commands', 'mode_commands', 'style_commands', 'bell'):
++            self.assertEqual(result[key], 1, key)
++        self.assertEqual(result['printable_bytes'], len(private))
++        self.assertNotIn(private, json.dumps(vars(metrics)))
++        self.assertTrue(all(isinstance(value, int) for value in result.values()))
++
++
++if __name__ == '__main__':
++    unittest.main()
+diff --git a/tui_output_metrics.py b/tui_output_metrics.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d368ea2a73d0b409e65bd69a8da7476f9ddd349f
+--- /dev/null
++++ b/tui_output_metrics.py
+@@ -0,0 +1,86 @@
++"""Count terminal operations without retaining text, escape payloads, or IDs."""
++
++
++class OutputMetrics:
++    def __init__(self):
++        self.counts = dict.fromkeys((
++            'bytes', 'printable_bytes', 'bell', 'cursor_commands',
++            'erase_display', 'clear_entire_display', 'erase_line', 'scroll_commands', 'style_commands',
++            'mode_commands', 'other_csi', 'escape_sequences',
++        ), 0)
++        self.state = 'text'
++        self.length = 0
++        self.parameter = 0
++        self.parameter_done = False
++
++    def feed(self, data):
++        self.counts['bytes'] += len(data)
++        for value in data:
++            if self.state == 'osc':
++                if value == 7:
++                    self.state = 'text'
++                elif value == 27:
++                    self.state = 'osc_escape'
++            elif self.state == 'osc_escape':
++                self.state = 'text' if value == 92 else 'osc'
++            elif self.state == 'string':
++                if value == 27:
++                    self.state = 'string_escape'
++            elif self.state == 'string_escape':
++                self.state = 'text' if value == 92 else 'string'
++            elif self.state == 'escape':
++                self.counts['escape_sequences'] += 1
++                self.length = 0
++                self.parameter = 0
++                self.parameter_done = False
++                if value == 91:
++                    self.state = 'csi'
++                elif value == 93:
++                    self.state = 'osc'
++                elif value in (80, 94, 95):
++                    self.state = 'string'
++                elif 32 <= value <= 47:
++                    self.state = 'escape_intermediate'
++                else:
++                    self.state = 'text'
++            elif self.state == 'escape_intermediate':
++                if 48 <= value <= 126:
++                    self.state = 'text'
++            elif self.state == 'csi':
++                self.length += 1
++                if 64 <= value <= 126:
++                    if value in b'ABCDEFGHfGd`sa':
++                        key = 'cursor_commands'
++                    elif value == 74:
++                        key = 'erase_display'
++                        if self.parameter == 2:
++                            self.counts['clear_entire_display'] += 1
++                    elif value == 75:
++                        key = 'erase_line'
++                    elif value in b'LMSTr':
++                        key = 'scroll_commands'
++                    elif value == 109:
++                        key = 'style_commands'
++                    elif value in b'hl':
++                        key = 'mode_commands'
++                    else:
++                        key = 'other_csi'
++                    self.counts[key] += 1
++                    self.state = 'text'
++                elif value == 27:
++                    self.state = 'escape'
++                elif value in (24, 26) or self.length > 128:
++                    self.state = 'text'
++                elif 48 <= value <= 57 and not self.parameter_done:
++                    self.parameter = min(self.parameter * 10 + value - 48, 9999)
++                elif value == 59:
++                    self.parameter_done = True
++            elif value == 27:
++                self.state = 'escape'
++            elif value == 7:
++                self.counts['bell'] += 1
++            elif value >= 32 and value != 127:
++                self.counts['printable_bytes'] += 1
++
++    def snapshot(self):
++        return dict(self.counts)

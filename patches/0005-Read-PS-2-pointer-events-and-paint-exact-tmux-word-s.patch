@@ -1,0 +1,1109 @@
+From 3a5c17badf8a78ae8c82c341ce122dd1262a03d0 Mon Sep 17 00:00:00 2001
+From: 13e7h4x <28906286+13e7h4x@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:05:24 -0500
+Subject: [PATCH 5/7] Read PS/2 pointer events and paint exact tmux word
+ selections on the 3486
+
+
+diff --git a/5250_terminal.py b/5250_terminal.py
+index 3cf92ebd7e5358a56005242f81231bf30261bd4a..84ed6a6aea991bb17f02af43ab633e048a9d1977 100644
+--- a/5250_terminal.py
++++ b/5250_terminal.py
+@@ -21,6 +21,7 @@
+ # SOFTWARE.
+ 
+ import _thread
++from selection import Fields, SIZE
+ import time
+ import argparse
+ import array
+@@ -1152,6 +1153,10 @@ for _index, _code in enumerate(ENHANCED_FUNCTION_KEYS):
+         _entry[1] = _entry[0][:-1] + ';2~'
+     scancodeDictionaries['ENHANCED_US_PC'][_code] = _entry
+ scancodeDictionaries['ENHANCED_US_PC']['FUNCTION_KEYS'] = ENHANCED_FUNCTION_KEYS
++# Keypad Tab (right arrow to a bar, directly above +). Reuse the F15
++# sequence so both hardware keys operate the same tmux toggle.
++scancodeDictionaries['ENHANCED_US_PC']['SELECTION_TOGGLE'] = 0x7C
++scancodeDictionaries['ENHANCED_US_PC']['POINTER_SECONDARY'] = 0x58
+ 
+ # Dedicated editing cluster, not the numeric keypad's 7 and 1 keys.
+ # The blank key with ErInp on its front occupies the PC End position.
+@@ -1204,6 +1209,7 @@ ACK = int('110000', 2)
+ READ_ACTIVATE = int('0', 2)
+ WRITE_ACTIVATE = int('1', 2)
+ READ_DATA = int('01000', 2)
++READ_LIGHT_PEN = 0xA0 | READ_DATA
+ READ_FIELD_IMMEDIATE = int('11001', 2)
+ READ_REGISTERS = int('11100', 2)
+ READ_TO_END_OF_LINE = int('01010', 2)
+@@ -1446,7 +1452,8 @@ class Interceptor(object):
+         if debugIO:
+             readLog.write(data.encode())
+ 
+-        self.term.txStringWithEscapeChars(data)
++        with self.term.display_lock:
++            self.term.txStringWithEscapeChars(data)
+         return
+ 
+     def stdin_read(self, data):
+@@ -1637,8 +1644,41 @@ def decodeDataResponse(response):
+ # Class that controls the serial port (USB) for send and receive
+ class SerialPortControl:
+ 
++    def readPointer(self, rx, tx, terminal):
++        """Read a 3486 light-pen response on the same serial writer as POLL."""
++        addr = terminal.getStationAddress()
++        def send(command):
++            tx.write(chr(64 + (command & 63)) + chr(64 + addr * 4 + (command >> 6)) + '\n')
++            words = []
++            if not self.waitResponse(rx, False, addr, capture=words):
++                raise TimeoutError
++            return words
++
++        # IBM 5250 attachment information, section 2.4.7.1. Acknowledge
++        # only after reading the feature. Keep its 16 words out of keyboard input.
++        send(READ_LIGHT_PEN)
++        send(EOQ)
++        for _ in range(8):
++            time.sleep(max(.005, terminal.getPollDelayUs() / 1000000))
++            reply = send(POLL)
++            if not reply or len(reply[0]) != 2:
++                continue
++            status = decodeStatusResponse(reply[0])
++            if status.getExceptionStatus() or status.getLineParity():
++                return None
++            if not status.getBusy():
++                break
++        else:
++            return None
++        try:
++            words = send(READ_ACTIVATE)
++        finally:
++            send(EOQ)
++        if len(words) == 16 and all(len(w) == 2 for w in words):
++            return decodeDataResponse(words[0]), decodeDataResponse(words[1])
++
+     # Wait for responses from terminals and invoke their processing
+-    def waitResponse(self, serialPort, pushToInputQueue, terminal):
++    def waitResponse(self, serialPort, pushToInputQueue, terminal, capture=None):
+         global debugLog
+         global term
+         global debugConnection
+@@ -1656,6 +1696,8 @@ class SerialPortControl:
+                     elif len(ans) > 0:
+                         if debugConnection:
+                             debugLog.write("RECEIVED: " + ans + "\n")
++                        if capture is not None:
++                            capture.append(ans)
+                         if pushToInputQueue:
+                             inputQueue[terminal].put(ans + "\n")
+                     ans = serialPort.readline()
+@@ -1761,6 +1803,18 @@ class SerialPortControl:
+                         lastmicrosresponse[terminal.getStationAddress()] = int(round(time.time_ns() / 1000))
+                         self.processResponse(terminal.getStationAddress())
+ 
++                    if terminal.pointerPending:
++                        terminal.pointerPending = False
++                        owner = terminal.selectionOwner
++                        if owner is not None:
++                            try:
++                                event = self.readPointer(serialPort, serialPortWrite, terminal)
++                            except TimeoutError:
++                                event = None
++                            if event and owner is terminal.selectionOwner:
++                                terminal.pointerClick(*event)
++                            continue
++
+                     doNotSendCommands = 0
+                     if not outputQueue[terminal.getStationAddress()].empty():
+                         # debugLog.write ("ACK\n")
+@@ -1827,6 +1881,10 @@ class SerialPortControl:
+             firstWord = inputQueue[terminal].get()
+             # the5250log.write(firstWord)
+             status = decodeStatusResponse(firstWord)
++            debugLog.poll_shape(1 + inputQueue[terminal].qsize(),
++                                status.getOutstandingStatus(),
++                                status.getResponseLevel() != term[terminal].getResponseLevel(),
++                                len(firstWord.strip()) > 2)
+ 
+             debugLog.write("RECEIVED STATUS WORD:\n")
+             if debugConnection:
+@@ -1844,6 +1902,10 @@ class SerialPortControl:
+                                str(status.getLineParity()) + "\n")
+ 
+             term[terminal].setBusy(status.getBusy())
++            if (status.getOutstandingStatus() and not status.getExceptionStatus()
++                    and not status.getLineParity() and term[terminal].selectionOwner is not None
++                    and 'SELECTION_TOGGLE' in term[terminal].scancodeDictionary):
++                term[terminal].pointerPending = True
+ 
+             term[terminal].setLineParity(status.getLineParity())
+ 
+@@ -1914,6 +1976,10 @@ class SerialPortControl:
+                             debugLog.write("RECEIVED DATA WORD: " + secondWord)
+                         # the5250log.write(secondWord)
+                         scancode = decodeDataResponse(secondWord)
++                        if scancode not in (0, 0xff):
++                            debugLog.write("NONIDLE INPUT WORD")
++                        if len(secondWord.rstrip('\n')) > 2:
++                            debugLog.write("LONG INPUT WORD")
+                         # debugLog.write ("RECEIVED DATA BYTE: " +
+                         # str(scancode) + "\n")
+                         # get keystroke if ack is not pending and is different
+@@ -2100,6 +2166,42 @@ class MyPrompt(cmd.Cmd):
+         term[cmd.Cmd.activeTerminal].txString(string)
+         return
+ 
++    def do_selection(self, state):
++        """Own the selection indicator for the lifetime of this helper."""
++        terminal = term[cmd.Cmd.activeTerminal]
++        with terminal.display_lock:
++            if state == 'on':
++                self.clicks = queue.Queue(maxsize=16)
++                terminal.selectionOwner = self
++                self.selectionTerminal = terminal
++                terminal.setIndicator(0x08, True)
++            elif state == 'next' and terminal.selectionOwner is self:
++                try:
++                    self.stdout.write(self.clicks.get_nowait() + '\n')
++                    self.stdout.flush()
++                except queue.Empty:
++                    pass
++            elif state == 'off':
++                self.releaseSelection(terminal)
++
++    def releaseSelection(self, terminal):
++        if terminal.selectionOwner is self:
++            terminal.selectionOwner = None
++            terminal.highlight()
++            terminal.setIndicator(0x08, False)
++
++    def do_highlight(self, string):
++        """Highlight a half-open range of visible cells, or clear with no arguments."""
++        args = string.split()
++        if args and (len(args) != 2 or any(not s.isdecimal() or len(s) > 4 for s in args)
++                     or not 0 <= int(args[0]) < int(args[1]) <= SIZE):
++            self.stdout.write('Invalid selection range.\n')
++            return
++        terminal = term[cmd.Cmd.activeTerminal]
++        with terminal.display_lock:
++            if terminal.selectionOwner is None or terminal.selectionOwner is self:
++                terminal.highlight(*map(int, args))
++
+     def do_txebcdic(self, string):
+         """Send or more data bytes to display.
+ 
+@@ -2484,6 +2586,11 @@ class VT52_to_5250():
+         self.EBCDICcodepage = EBCDICcodepage
+         self.destinationAddr = address
+         self.scancodeDictionary = scancodeDictionaries[scancodeDictionary]
++        self.display_lock = _thread.allocate_lock()
++        self.selectionOwner = None
++        self.pointerPending = False
++        self.fields = Fields()
++        self.reference = self.address = self.register = 0
+         self.cursorX = 0
+         self.cursorY = 0
+         self.savedCursorX = 0
+@@ -2532,6 +2639,10 @@ class VT52_to_5250():
+         return
+ 
+     def reset(self):
++        self.selectionOwner = None
++        self.pointerPending = False
++        self.fields = Fields()
++        self.reference = self.address = self.register = 0
+         self.cursorX = 0
+         self.cursorY = 0
+         self.savedCursorX = 0
+@@ -2931,7 +3042,60 @@ class VT52_to_5250():
+ 
+         return
+ 
++    def highlight(self, start=0, end=0):
++        # Called with display_lock held. Keep temporary attributes outside
++        # the blank map and restore both physical counters after painting.
++        fields = self.fields
++        wanted = fields.boundaries(start, end)
++        if wanted == fields.markers:
++            return
++        changes = {pos: 0x40 for pos in fields.markers if pos not in wanted}
++        changes.update((pos, code) for pos, code in wanted.items()
++                       if fields.markers.get(pos) != code)
++        def emit(command, data):
++            self.transmitCommandOrPoll(command, self.destinationAddr, data, 0)
++        for pos, code in changes.items():
++            emit(LOAD_ADDRESS_COUNTER, pos.to_bytes(2, 'big'))
++            emit(WRITE_DATA_LOAD_CURSOR, [1, code])
++            self.EOQ()
++        emit(LOAD_CURSOR_REGISTER, self.register.to_bytes(2, 'big'))
++        emit(LOAD_ADDRESS_COUNTER, self.address.to_bytes(2, 'big'))
++        self.EOQ()
++        fields.markers = wanted
++
+     def transmitCommand(self, command, destination, data):
++        markers = self.fields.markers
++        if markers:
++            if command == MOVE_DATA or (command == CLEAR and any(
++                    self.address <= p <= self.reference for p in markers)):
++                self.highlight()
++            elif command == WRITE_DATA_LOAD_CURSOR:
++                # tmux may repaint text under an unchanged selection. Preserve
++                # the attributes in blank cells until a real glyph replaces one.
++                overlap = {1 + (p - self.address) % SIZE: code for p, code in markers.items()
++                           if (p - self.address) % SIZE < len(data) - 1}
++                if any(data[i] != 0x40 for i in overlap):
++                    self.highlight()
++                elif overlap:
++                    wire = bytearray(data)
++                    for i, code in overlap.items():
++                        wire[i] = code
++                    self.fields.write(self.address, data[1:])
++                    self.address = self.register = (self.address + len(data) - 1) % SIZE
++                    return self.transmitCommandOrPoll(command, destination, wire, 0)
++        if command == LOAD_ADDRESS_COUNTER:
++            self.address = int.from_bytes(data, 'big')
++        elif command == LOAD_REFERENCE_COUNTER:
++            self.reference = int.from_bytes(data, 'big')
++        elif command == LOAD_CURSOR_REGISTER:
++            self.register = int.from_bytes(data, 'big')
++        elif command == CLEAR:
++            self.fields.clear(self.address, self.reference)
++        elif command == MOVE_DATA:
++            self.fields.move(self.address, self.register, self.reference)
++        elif command == WRITE_DATA_LOAD_CURSOR:
++            self.fields.write(self.address, data[1:])
++            self.address = self.register = (self.address + len(data) - 1) % SIZE
+         return self.transmitCommandOrPoll(command, destination, data, 0)
+ 
+     def transmitPoll(self, command, destination, data):
+@@ -3085,6 +3249,41 @@ class VT52_to_5250():
+         self.cursorY = 0
+         return
+ 
++    def queueClick(self, event):
++        owner = self.selectionOwner
++        if owner is not None:
++            try:
++                owner.clicks.put_nowait(event)
++            except queue.Full:
++                pass
++
++    def pointerClick(self, flags, column):
++        # Light pen reports a pressed tip in bits 7 and 6, plus a one-based row.
++        if flags & 0xe0 != 0xc0:
++            return
++        row = (flags & 31) - 1
++        # On the 3486, zero-based columns 19 and 27 report 23 and 31.
++        col = column - 4
++        if not (0 <= row < 24 and 0 <= col < 80):
++            return
++        pos = row * 80 + col
++        with self.display_lock:
++            if self.fields.blank[pos]:
++                event = 'blank'
++            else:
++                while pos % 80 and not self.fields.blank[pos - 1]:
++                    pos -= 1
++                event = str(pos)
++        self.queueClick(event)
++
++    def setIndicator(self, mask, enabled):
++        # Update a single OIA bit without disturbing other indicators.
++        value = self.indicatorsByte | mask if enabled else self.indicatorsByte & ~mask
++        if self.indicatorsByte != value:
++            self.indicatorsByte = value
++            self.transmitCommand(WRITE_DATA_LOAD_CURSOR_INDICATORS, self.destinationAddr, [value])
++            self.EOQ()
++
+     # Process scan code, either setting make/break status or converting to
+     # ASCII and sending to the shell
+     def processScanCode(self, scancode):
+@@ -3097,6 +3296,19 @@ class VT52_to_5250():
+                 self.modifierEvents[group] = self.modifierEvents.get(group, 0) + 1
+                 break
+         navigation = self.scancodeDictionary.get('NAVIGATION_KEYS', {})
++        if scancode == self.scancodeDictionary.get('POINTER_SECONDARY'):
++            if self.selectionOwner is not None:
++                # Queue behind any earlier clicks still awaiting tmux.
++                self.queueClick('copy')
++            else:
++                # tmux checks the actual mode again during toggle transitions.
++                interceptors[self.destinationAddr].stdin_read('\x1b[525~')
++            return
++        if scancode == self.scancodeDictionary.get('SELECTION_TOGGLE'):
++            self.isControlEnabled = self.isAltEnabled = self.isExtraEnabled = 0
++            interceptors[self.destinationAddr].stdin_read(
++                self.scancodeDictionary[ENHANCED_FUNCTION_KEYS[2]][1])
++            return
+         if self.isControlEnabled and self.isShiftEnabled:
+             clipboard = self.scancodeDictionary.get('CLIPBOARD_KEYS', {})
+             sequence = ('\x1b[' + str(ord(clipboard[scancode])) + ';6u'
+@@ -3184,30 +3396,14 @@ class VT52_to_5250():
+         elif scancode in self.scancodeDictionary['CAPS_LOCK']:
+             # CAPS LOCK
+             self.isCapsLockEnabled = not self.isCapsLockEnabled
+-            # Turn on light
+-            if self.isCapsLockEnabled:
+-                if not self.advancedFeatures:
+-                    self.indicatorsByte = self.indicatorsByte | 0x20
+-                    self.transmitCommand(WRITE_DATA_LOAD_CURSOR_INDICATORS,
+-                                         self.destinationAddr,
+-                                         [self.indicatorsByte])
+-                else:
++            with self.display_lock:
++                if self.advancedFeatures:
+                     self.transmitCommand(WRITE_CONTROL_DATA_INDICATORS,
+                                          self.destinationAddr,
+-                                         [0x80])
+-
+-            else:
+-                if not self.advancedFeatures:
+-                    self.indicatorsByte = self.indicatorsByte & 0xDF
+-                    self.transmitCommand(WRITE_DATA_LOAD_CURSOR_INDICATORS,
+-                                         self.destinationAddr,
+-                                         [self.indicatorsByte])
++                                         [0x80 if self.isCapsLockEnabled else 0])
++                    self.EOQ()
+                 else:
+-                    self.transmitCommand(WRITE_CONTROL_DATA_INDICATORS,
+-                                         self.destinationAddr,
+-                                         [0x00])
+-
+-            self.EOQ()
++                    self.setIndicator(0x20, self.isCapsLockEnabled)
+ 
+         else:
+             # regular key
+@@ -3874,7 +4070,14 @@ class VT52_to_5250():
+ 
+ #Launches Cmd attached to a file
+ def spawnCmd(file, connection):
+-        MyPrompt(file).cmdloop()
++        session = MyPrompt(file)
++        try:
++            session.cmdloop()
++        finally:
++            terminal = getattr(session, 'selectionTerminal', None)
++            if terminal is not None:
++                with terminal.display_lock:
++                    session.releaseSelection(terminal)
+         if connection is not None:
+             connection.shutdown(socket.SHUT_RDWR)
+             connection.close()
+diff --git a/config/tmux.conf b/config/tmux.conf
+new file mode 100644
+index 0000000000000000000000000000000000000000..4f90d422c608bbd3ec3bf81a75fd94b07a9862b7
+--- /dev/null
++++ b/config/tmux.conf
+@@ -0,0 +1,88 @@
++# Shared in-memory buffers; no clipboard synchronization or command history file.
++set -g status off
++set -g prefix None
++set -g prefix2 None
++unbind-key -a -T root
++unbind-key -a -T prefix
++set -g allow-rename off
++set -g automatic-rename off
++set -g base-index 0
++set -g default-terminal tmux-256color
++# Forward the completion bell even while the Bash window is selected.
++set -g bell-action any
++set -g visual-bell off
++set -g history-file ''
++set -s set-clipboard off
++set -g mode-keys emacs
++# A 5250 attribute needs an empty cell. Use the same space boundaries
++# for tmux's word selection and word motion, keeping paths and flags intact.
++set -g word-separators ' '
++# The managed bridge can paint an inverse field using only selection bounds.
++set-hook -g pane-mode-changed[5250] {
++    if-shell -F '#{&&:#{@selection_helper},#{==:#{pane_mode},copy-mode}}' {
++        run-shell -b 'python3 #{q:@selection_helper} #{q:socket_path} #{q:pane_id}'
++    }
++}
++# Bracketed paste provides explicit framing. Timing guesses can turn a fast
++# Shift+arrow then Ctrl+Shift+C into an unbound Ctrl+C sent to the application.
++set -g assume-paste-time 0
++# Distinct from keyboard paste. A click arriving during mode entry must
++# never paste into the application underneath the selection.
++set -s user-keys[525] "\033[525~"
++set -s user-keys[526] "\033[526~"
++bind-key -n User525 if-shell -F '#{@console_ready}' 'paste-buffer -b 5250-clipboard -pr'
++bind-key -T copy-mode User525 send-keys C-S-c
++
++# Every screen has its own PAM prompt.
++bind-key -n S-F1 select-window -t :0
++bind-key -T copy-mode S-F1 send-keys -X cancel \; select-window -t :0
++bind-key -n S-F2 select-window -t :1
++bind-key -T copy-mode S-F2 send-keys -X cancel \; select-window -t :1
++bind-key -n S-F3 select-window -t :2
++bind-key -T copy-mode S-F3 send-keys -X cancel \; select-window -t :2
++bind-key -n S-F4 select-window -t :3
++bind-key -T copy-mode S-F4 send-keys -X cancel \; select-window -t :3
++bind-key -n S-F5 select-window -t :4
++bind-key -T copy-mode S-F5 send-keys -X cancel \; select-window -t :4
++bind-key -n S-F6 select-window -t :5
++bind-key -T copy-mode S-F6 send-keys -X cancel \; select-window -t :5
++bind-key -n S-F7 select-window -t :6
++bind-key -T copy-mode S-F7 send-keys -X cancel \; select-window -t :6
++bind-key -n S-F8 select-window -t :7
++bind-key -T copy-mode S-F8 send-keys -X cancel \; select-window -t :7
++bind-key -n S-F9 select-window -t :8
++bind-key -T copy-mode S-F9 send-keys -X cancel \; select-window -t :8
++bind-key -n S-F10 select-window -t :9
++bind-key -T copy-mode S-F10 send-keys -X cancel \; select-window -t :9
++bind-key -n S-F11 select-window -t :10
++bind-key -T copy-mode S-F11 send-keys -X cancel \; select-window -t :10
++bind-key -n S-F12 select-window -t :11
++bind-key -T copy-mode S-F12 send-keys -X cancel \; select-window -t :11
++
++# Keep the last cell of row one free for the inverse field when a selection
++# starts in column one of row two. Escape remains the no-copy exit.
++bind-key -n User526 if-shell -F '#{@console_ready}' 'copy-mode -H'
++bind-key -T copy-mode User526 if-shell -F '#{selection_present}' {
++    send-keys -X copy-pipe-and-cancel 'tmux load-buffer -b 5250-clipboard - && tmux save-buffer -b 5250-clipboard - | tmux load-buffer -b 5250-primary -'
++} {
++    send-keys -X cancel
++}
++bind-key -n C-S-v if-shell -F '#{@console_ready}' { run-shell -b 'tmux paste-buffer -t #{q:pane_id} -b 5250-clipboard -pr 2>/dev/null || tmux paste-buffer -t #{q:pane_id} -pr' }
++bind-key -n S-IC if-shell -F '#{@console_ready}' { run-shell -b 'tmux paste-buffer -t #{q:pane_id} -b 5250-primary -pr 2>/dev/null || tmux paste-buffer -t #{q:pane_id} -pr' }
++bind-key -n C-S-c if-shell -F '#{@console_ready}' { if-shell -F '#{@console_compact}' 'send-keys -H 1b 5b 39 39 3b 36 75' 'display-message "Keypad Tab toggles selection. Space selects a word."' }
++bind-key -n C-S-x if-shell -F '#{@console_ready}' { if-shell -F '#{@console_compact}' 'send-keys -H 1b 5b 31 32 30 3b 36 75' 'display-message "Output is read-only. Bash editing uses Ctrl+W/K/U."' }
++bind-key -n C-S-a if-shell -F '#{@console_ready}' { if-shell -F '#{@console_compact}' 'send-keys -H 1b 5b 39 37 3b 36 75' 'copy-mode ; send-keys -X history-top ; send-keys -X begin-selection ; send-keys -X history-bottom ; send-keys -X end-of-line' }
++# Park the cursor on the first character of the active word. Starting at
++# the exclusive end would waste the first Left press on the same word.
++bind-key -T copy-mode Space send-keys -X select-word \; send-keys -X previous-space
++bind-key -T copy-mode Left if-shell -F '#{selection_active}' 'send-keys -X previous-space' 'send-keys -X cursor-left'
++bind-key -T copy-mode Right if-shell -F '#{selection_active}' 'send-keys -X next-space' 'send-keys -X cursor-right'
++# tmux word mode can put the cursor past the last word on vertical moves.
++bind-key -T copy-mode Up if-shell -F '#{selection_active}' 'send-keys -X cursor-up ; send-keys -X back-to-indentation' 'send-keys -X cursor-up'
++bind-key -T copy-mode Down if-shell -F '#{selection_active}' 'send-keys -X cursor-down ; send-keys -X back-to-indentation' 'send-keys -X cursor-down'
++bind-key -T copy-mode Enter send-keys -X copy-pipe-and-cancel 'tmux load-buffer -b 5250-clipboard - && tmux save-buffer -b 5250-clipboard - | tmux load-buffer -b 5250-primary -'
++bind-key -T copy-mode C-S-c if-shell -F '#{selection_present}' 'send-keys -X copy-pipe-no-clear "tmux load-buffer -b 5250-clipboard - && tmux save-buffer -b 5250-clipboard - | tmux load-buffer -b 5250-primary -"'
++bind-key -T copy-mode C-S-v send-keys -X cancel \; paste-buffer -b 5250-clipboard -pr
++bind-key -T copy-mode C-S-x display-message 'Output is read-only; Ctrl+Shift+C copies it.'
++bind-key -T copy-mode C-S-a send-keys -X history-top \; send-keys -X begin-selection \; send-keys -X history-bottom \; send-keys -X end-of-line
++bind-key -T copy-mode Escape send-keys -X cancel
+diff --git a/console_diagnostics.py b/console_diagnostics.py
+index 04c0d955be0b21e29bce290c343a08a41031813b..3fd25614fa3ff7c333c30202f577b3573ffd8cae 100644
+--- a/console_diagnostics.py
++++ b/console_diagnostics.py
+@@ -23,6 +23,8 @@ class PrivacyDiagnostics:
+         ('[EOTX]', 'converter_completion'),
+         ('RECEIVED STATUS WORD:', 'terminal_status'),
+         ('RECEIVED SCANCODE:', 'key_event'),
++        ('NONIDLE INPUT WORD', 'nonidle_input'),
++        ('LONG INPUT WORD', 'long_input'),
+     )
+ 
+     def __init__(self):
+@@ -41,6 +43,18 @@ class PrivacyDiagnostics:
+         with self._lock:
+             return dict(self._counts)
+ 
++    def poll_shape(self, words, outstanding, changed, extended):
++        """Count response shapes only. Never retain data words or coordinates."""
++        with self._lock:
++            if words > 1:
++                self._counts['multiword_reply' if words > 2 else 'two_word_reply'] += 1
++            if outstanding:
++                self._counts['outstanding_status'] += 1
++            if changed:
++                self._counts['response_toggle'] += 1
++            if extended:
++                self._counts['extended_reply'] += 1
++
+     def flush(self):
+         pass
+ 
+diff --git a/docs/MOUSE.md b/docs/MOUSE.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..8e580453ab4dd3f4bae17e3910f4721177bbde2d
+--- /dev/null
++++ b/docs/MOUSE.md
+@@ -0,0 +1,78 @@
++# Selecting and copying on an IBM 3486
++
++Press the keypad **→|** key between minus and plus to toggle selection
++mode in an application. The **^** in the middle of the operator information
++area (OIA) means selection is on. This uses the Insert indicator. The
++left System Available block and Caps Lock indicator keep their usual roles.
++
++For a quick copy, toggle on, click the first and last words, then toggle
++off. Right-click to paste. Escape exits without copying. Toggling off
++with no selection keeps the previous clipboard.
++
++| Action | Selection on | Selection off |
++|---|---|---|
++| First left click on text | Select that word | No selection |
++| Second left click on text | Include words through this one, in either direction | No selection |
++| Third left click anywhere | Clear selection, ready to start again | No selection |
++| Move the mouse | Keep both endpoints fixed | Move the local pointer |
++| Right click | Copy the selection in place, or do nothing if empty | Paste the shared clipboard |
++| Ctrl+Shift+C | Copy and keep the selection | Use the foreground application's copy shortcut |
++| Ctrl+Shift+V | Exit selection and paste | Paste |
++| Keypad →\| | Copy the current selection and exit | Enter selection |
++
++For keyboard selection, move with the arrows and tap Space once. Left
++and Right move by word. Up and Down jump to the first word on the adjacent
++line. Enter copies and exits. Escape cancels. Ctrl+Shift+V and Shift+Insert
++paste the clipboard and primary selection respectively. To copy between
++windows, toggle off to copy, switch with F13 through F24 and paste.
++
++## Selection boundaries
++
++tmux selects space-delimited words. Paths, punctuation and flags stay
++intact. The cursor rests at the start of the active word. Both endpoints
++are inclusive at the word level. Blank clicks cannot anchor a word.
++The bridge tracks blank cells only. A reverse field (21 hex) and normal
++field (20 hex) occupy one blank cell each, immediately outside the actual
++selection. If either cell is unavailable or the selection runs off the
++display, no extra characters are highlighted. Copying still works.
++The overlay expects one 80 by 24 pane and a linear selection.
++Keypad Tab opens copy mode with the tmux position counter hidden. The
++last cell of the first row must stay blank for the reverse attribute
++when the selection starts in column one of the second row.
++
++## Hardware observations
++
++The complete test passed on the physical 3486. Keypad Tab switched the
++central ^ on and off. Two primary clicks selected SELECT and then SELECT ME.
++Right-clicking away from the selected words copied exactly SELECT ME to
++both buffers. The third primary click cleared the selection. After leaving
++selection mode, right-click pasted the sample into a test receiver which
++reported MATCH. No terminal exceptions occurred during this test.
++
++The 3486's local PS/2 pointer became visible after the terminal was
++restarted. Plain dragging and Shift-drag did not supply usable motion
++reports. The click scheme needs no motion reports and uses tmux's two
++in-memory buffers across both windows.
++
++* Keypad Tab sends scan 7C hex on the Enhanced US keyboard. The PC preset
++  maps it to a dedicated selection sequence. Right click consistently sent the
++  otherwise unused scan 58 hex in three controlled tests.
++* The outstanding-status bit signals a pending feature read. It does
++  not identify a button by itself. The console uses Read Data A8 hex
++  (four-bit feature address A), EOQ, a ready poll, Read Activate and EOQ.
++  A previous probe searched only even addresses and failed to complete
++  one sequence between reads. A paced comparison isolated feature A.
++* The first two of 16 returned bytes carry a tip flag and coordinates.
++  The row in the lower five bits is one based. Calibration on the fourth
++  row at zero-based columns 19 and 27 returned C4 hex and column values
++  23 and 31 respectively. The four-column correction is specific to the
++  tested setup. Unpressed, invalid and off-screen reports are discarded.
++* Only an active selection helper receives click positions. It uses tmux
++  cursor commands and never reads the pane text. Clipboard data, original
++  reports and coordinates are excluded from diagnostics. The temporary
++  calibration code is not part of the service.
++
++See IBM's [5250 attachment information, sections 2.4.7.1 and 2.4.16.1](https://www.bitsavers.org/pdf/ibm/5250_5251/5250_Information_Display_System_to_S36_S38_AS400_System_Units_Product_Attachment_Information_198910.pdf)
++for light-pen response frames and the discrete indicator word. The
++[5494 controller reference](https://bitsavers.trailing-edge.com/pdf/ibm/5494/SC30-3533-02_5494_Remote_Control_Unit_Functions_Reference_Rel_2.0_199311.pdf)
++describes a separate host-level programmable mouse protocol.
+diff --git a/selection.py b/selection.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e5e2da9f5451e990541e33e01b42da2aeb64ddd7
+--- /dev/null
++++ b/selection.py
+@@ -0,0 +1,157 @@
++"""5250 field boundaries and tmux's half-open, history-relative selection."""
++
++WIDTH, HEIGHT = 80, 24
++SIZE = WIDTH * HEIGHT
++
++
++def visible_range(fields):
++    """Clip an emacs selection to the physical screen, in reading order."""
++    if len(fields) != 9 or not all(s.isdecimal() for s in fields):
++        return None
++    width, height, history, scroll, rectangle, x, y, end_x, end_y = map(int, fields)
++    if (width, height) != (WIDTH, HEIGHT) or rectangle or scroll > history:
++        return None
++    offset = (history - scroll) * WIDTH
++    start, end = sorted((y * WIDTH + x - offset, end_y * WIDTH + end_x - offset))
++    start, end = max(0, start), min(SIZE, end)
++    return (start, end) if start < end else None
++
++
++class Fields:
++    """Track only known blank cells. Never read back or retain screen text."""
++
++    def __init__(self):
++        self.blank = bytearray(SIZE)
++        self.markers = {}
++
++    def write(self, pos, data):
++        for i, code in enumerate(data, pos):
++            self.blank[i % SIZE] = code == 0x40
++
++    def clear(self, first, last):
++        if 0 <= first <= last < SIZE:
++            self.blank[first:last+1] = bytes([1]) * (last - first + 1)
++
++    def move(self, source, last, target):
++        first, end = sorted((source, last))
++        dest = target - (source - first)
++        length = end - first + 1
++        if 0 <= first <= end < SIZE and 0 <= dest <= SIZE - length:
++            self.blank[dest:dest+length] = self.blank[first:end+1]
++        else:
++            self.blank = bytearray(SIZE)
++
++    def boundaries(self, start, end):
++        # tmux owns the selection. Each field attribute consumes one cell
++        # outside that exact range. Never expand the highlight to fit.
++        if not 0 < start < end < SIZE:
++            return {}
++        if not self.blank[start - 1] or not self.blank[end]:
++            return {}
++        return {end: 0x20, start - 1: 0x21}
++
++
++STATE = ('#{pane_mode}|#{window_active}|#{pane_active}|#{pane_width}|#{pane_height}|'
++         '#{history_size}|#{scroll_position}|#{rectangle_toggle}|'
++         '#{selection_start_x}|#{selection_start_y}|#{selection_end_x}|#{selection_end_y}')
++
++
++def handle_click(tmux, pane, phase, event):
++    """Move only the copy cursor. Never send a click to the underlying program."""
++    if event == 'copy':
++        tmux('send-keys', '-t', pane, 'C-S-c')
++        return phase
++    actions = []
++    def move(action, count=1):
++        if count:
++            if actions:
++                actions.append(';')
++            actions.extend(['send-keys', '-t', pane, '-N', str(count), '-X', action])
++    if phase == 2:
++        move('clear-selection')
++        phase = 0
++    elif event.isdecimal() and 0 <= int(event) < SIZE:
++        row, col = divmod(int(event), WIDTH)
++        if phase == 0:
++            move('clear-selection')
++        move('top-line')
++        move('cursor-down', row)
++        move('start-of-line')
++        move('cursor-right', col)
++        if phase == 0:
++            move('select-word')
++            move('previous-space')
++        phase += 1
++    if actions:
++        tmux(*actions)
++    return phase
++
++
++def follow(server, pane):
++    """Observe coordinates only while the pane is in tmux copy mode."""
++    import socket
++    import subprocess
++    import time
++
++    with socket.socket(socket.AF_UNIX) as sock:
++        sock.settimeout(2)
++        sock.connect('/tmp/5250_cmd_sock')
++
++        def prompt():
++            data = b''
++            while not data.rstrip().endswith(b'5250>'):
++                chunk = sock.recv(512)
++                if not chunk:
++                    raise ConnectionError
++                data += chunk
++            return data.rstrip()[:-5].strip().decode('ascii')
++
++        def tmux(*args):
++            return subprocess.check_output(
++                ['tmux', '-S', server, *args], timeout=2, stderr=subprocess.DEVNULL).decode()
++
++        prompt()
++        painted = False
++        active = False
++        phase = 0
++        try:
++            while True:
++                result = tmux('display-message', '-p', '-t', pane, STATE).strip().split('|')
++                if result[0] != 'copy-mode':
++                    break
++                visible = result[1:3] == ['1', '1']
++                if visible != active:
++                    sock.sendall(b'selection on\n' if visible else b'selection off\n')
++                    prompt()
++                    active = visible
++                    painted = False
++                    phase = 0
++                if active and result[3:5] == ['80', '24']:
++                    sock.sendall(b'selection next\n')
++                    event = prompt()
++                    if event:
++                        phase = handle_click(tmux, pane, phase, event)
++                        continue
++                span = visible_range(result[3:]) if active else None
++                if span or painted:
++                    # Recheck after a PTY repaint. The bridge deduplicates
++                    # identical ranges and never sends text back.
++                    painted = bool(span)
++                    command = 'highlight %d %d' % span if span else 'highlight'
++                    sock.sendall((command + '\n').encode())
++                    prompt()
++                time.sleep(.075 if span else .12)
++        finally:
++            if active:
++                sock.sendall(b'selection off\n')
++                prompt()
++
++
++if __name__ == '__main__':
++    import subprocess
++    import sys
++    try:
++        follow(*sys.argv[1:])
++    except (OSError, subprocess.SubprocessError):
++        # Clipboard operations are independent and remain usable offline.
++        pass
+diff --git a/tests/test_console_fixes.py b/tests/test_console_fixes.py
+index 24339d356bbb91133b8184ed29e6c6827f099904..7433616d9383f8fffbc9dd2e3378caebf4edf12d 100644
+--- a/tests/test_console_fixes.py
++++ b/tests/test_console_fixes.py
+@@ -24,6 +24,90 @@ check_spec.loader.exec_module(privacy_check)
+ 
+ 
+ class ConsoleFixes(unittest.TestCase):
++    def test_pointer_transaction_waits_for_ready_and_rejects_truncated_frames(self):
++        terminal = bridge.VT52_to_5250(0, 'ENHANCED_US_PC', 5000, 'cp037', False, True)
++        port = bridge.SerialPortControl()
++        # Encode the high bits independently, as in the converter's six-bit framing.
++        def frame(value):
++            return chr(64 + (bridge.reverseByte(value) >> 2)) + chr(64 + (bridge.reverseByte(value >> 6) >> 3))
++        for length in (16, 15):
++            tx = io.StringIO()
++            def respond(rx, push, addr, capture):
++                self.assertFalse(push)
++                op = tx.getvalue().splitlines()[-1]
++                if op == 'P@':
++                    capture.append(frame(128 if tx.getvalue().count('P@') == 1 else 0))
++                if op == '@@':
++                    capture.extend([frame(196), frame(23)] + [frame(0)] * (length - 2))
++                return True
++            with patch.object(port, 'waitResponse', side_effect=respond):
++                result = port.readPointer(None, tx, terminal)
++            self.assertEqual(result, (196, 23) if length == 16 else None)
++            self.assertEqual(tx.getvalue().splitlines(), ['hB', 'bA', 'P@', 'P@', '@@', 'bA'])
++
++    def test_3486_click_coordinates_and_right_click_are_mode_specific(self):
++        terminal = bridge.VT52_to_5250(0, 'ENHANCED_US_PC', 5000, 'cp037', False, True)
++        with patch.multiple(bridge, create=True, term=[terminal], defaultActiveTerminal=0), \
++                patch.object(terminal, 'transmitCommand'), patch.object(terminal, 'EOQ'):
++            prompt = bridge.MyPrompt(io.StringIO())
++            prompt.do_selection('on')
++            terminal.fields.clear(0, 1919)
++            terminal.fields.write(259, 'SELECT ME'.encode('cp037'))
++            for invalid in [(0xff, 0xff), (0x84, 23), (0xc0, 23), (0xc4, 3),
++                            (0xc4, 84), (0xd9, 10)]:
++                terminal.pointerClick(*invalid)
++            self.assertTrue(prompt.clicks.empty())
++            terminal.pointerClick(196, 23)
++            terminal.pointerClick(196, 31)
++            terminal.processScanCode(0x58)
++            self.assertEqual([prompt.clicks.get_nowait() for _ in range(3)],
++                             ['259', '266', 'copy'])
++            prompt.do_selection('off')
++
++    def test_selection_indicator_tracks_owner_and_preserves_caps(self):
++        terminal = bridge.VT52_to_5250(0, 'ENHANCED_US_PC', 5000, 'cp037', False, True)
++        with patch.multiple(bridge, create=True, term=[terminal], defaultActiveTerminal=0), \
++                patch.object(terminal, 'transmitCommand') as tx, patch.object(terminal, 'EOQ'):
++            first = bridge.MyPrompt(io.StringIO())
++            second = bridge.MyPrompt(io.StringIO())
++            first.do_selection('on')
++            second.do_selection('on')
++            first.do_selection('off')
++            terminal.processScanCode(0x14)
++            second.do_selection('off')
++            terminal.processScanCode(0x14)
++            self.assertEqual([call.args[2] for call in tx.call_args_list], [[8], [40], [32], [0]])
++    def test_highlight_updates_only_whitespace_and_restores_counters(self):
++        terminal = bridge.VT52_to_5250(0, 'ENHANCED_US_PC', 10000, 'cp037', False, True)
++        with patch.object(terminal, 'transmitCommandOrPoll') as tx, \
++                patch.object(terminal, 'endOfCommandSequence'):
++            terminal.ESC_E()
++            terminal.ESC_Y(3, 19)
++            terminal.txEbcdic('SELECT ME'.encode('cp037'))
++            terminal.ESC_Y(8, 6)
++            tx.reset_mock()
++            terminal.highlight(259, 268)
++            self.assertEqual(terminal.fields.markers, {258: 33, 268: 32})
++            self.assertEqual([c.args[2] for c in tx.call_args_list
++                              if c.args[0] == bridge.WRITE_DATA_LOAD_CURSOR], [[1, 32], [1, 33]])
++            self.assertEqual(tx.call_args_list[-2].args[2], (646).to_bytes(2, 'big'))
++            tx.reset_mock()
++            terminal.highlight(259, 268)
++            tx.assert_not_called()
++            terminal.ESC_Y(3, 18)
++            terminal.txEbcdic(' SELECT ME'.encode('cp037'))
++            self.assertEqual(terminal.fields.markers, {258: 33, 268: 32})
++            writes = [c.args[2] for c in tx.call_args_list
++                      if c.args[0] == bridge.WRITE_DATA_LOAD_CURSOR]
++            self.assertEqual(len(writes), 1)
++            self.assertEqual(writes[0][1], 33)
++            terminal.ESC_Y(8, 6)
++            terminal.highlight(259, 265)
++            self.assertEqual(terminal.fields.markers, {258: 33, 265: 32})
++            terminal.highlight()
++            self.assertFalse(terminal.fields.markers)
++            self.assertEqual((terminal.cursorX, terminal.cursorY), (8, 6))
++
+     def test_daemon_pty_wait_ignores_disabled_stdin_and_yields_when_full(self):
+         class StopLoop(Exception):
+             pass
+diff --git a/tests/test_selection.py b/tests/test_selection.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..77ee3d4bc2187a2b5f60f969ffedb85cdc4785c6
+--- /dev/null
++++ b/tests/test_selection.py
+@@ -0,0 +1,106 @@
++from pathlib import Path
++import subprocess
++import tempfile
++import time
++import unittest
++from selection import Fields, STATE, visible_range, handle_click
++
++
++class Selection(unittest.TestCase):
++    def test_tmux_cursor_field_and_both_buffers_agree(self):
++        config = Path(__file__).resolve().parents[1] / 'config/tmux.conf'
++        lines = ['   alpha /tmp/foo-bar.txt  --flag delta', '   example sample. cool']
++        fields = Fields()
++        fields.clear(0, 1919)
++        for row, line in enumerate(lines):
++            fields.write(row * 80, line.encode('cp037'))
++        with tempfile.TemporaryDirectory() as tmp:
++            def tmux(*args):
++                return subprocess.check_output(
++                    ['tmux', '-S', tmp + '/tmux', *args], stderr=subprocess.DEVNULL).decode()
++            tmux('-f', str(config), 'new-session', '-d', '-x80', '-y24', '-s', 'test',
++                 "printf '%s\\r\\n' '" + "' '".join(lines) + "'; exec sleep 60")
++            try:
++                for _ in range(50):
++                    if tmux('capture-pane', '-p').startswith(lines[0]):
++                        break
++                    time.sleep(.02)
++                tmux('copy-mode')
++                pane = tmux('display', '-p', '#{pane_id}').strip()
++                phase = 0
++                for cell, span in [('9', (9, 25)), ('27', (9, 33)), ('copy', (9, 33)),
++                                   ('blank', None), ('83', (83, 90)), ('3', (3, 90)),
++                                   ('9', None)]:
++                    phase = handle_click(tmux, pane, phase, cell)
++                    result = tmux('display', '-p', STATE).strip().split('|')
++                    self.assertEqual(visible_range(result[3:]), span)
++                tmux('send-keys', '-X', 'cancel')
++                for _ in range(50):
++                    if '5250-primary' in tmux('list-buffers', '-F', '#{buffer_name}'):
++                        break
++                    time.sleep(.02)
++                self.assertEqual(tmux('show-buffer', '-b', '5250-primary'), '/tmp/foo-bar.txt  --flag')
++                for keys, cursor, expected in [
++                    ([], '9,0', '/tmp/foo-bar.txt'),
++                    (['Right'], '27,0', '/tmp/foo-bar.txt  --flag'),
++                    (['Right', 'Right', 'Left'], '27,0', '/tmp/foo-bar.txt  --flag'),
++                    (['Left'], '3,0', 'alpha /tmp/foo-bar.txt'),
++                    (['Left', 'Right'], '9,0', '/tmp/foo-bar.txt'),
++                    (['Down'], '3,1', lines[0][9:] + '\n   example'),
++                ]:
++                    with self.subTest(keys=keys):
++                        for name in ('5250-clipboard', '5250-primary'):
++                            tmux('set-buffer', '-b', name, 'unchanged')
++                        tmux('copy-mode')
++                        tmux('send-keys', '-X', 'top-line')
++                        tmux('send-keys', '-X', 'start-of-line')
++                        tmux('send-keys', '-N', '11', '-X', 'cursor-right')
++                        tmux('send-keys', 'Right')
++                        pos = '#{copy_cursor_x},#{copy_cursor_y}'
++                        self.assertEqual(tmux('display', '-p', pos).strip(), '12,0')
++                        tmux('send-keys', 'Space', *keys)
++                        state = tmux('display', '-p', STATE).strip().split('|')
++                        self.assertEqual(tmux('display', '-p', pos).strip(), cursor)
++                        start, end = visible_range(state[3:])
++                        self.assertEqual(fields.boundaries(start, end), {start-1: 33, end: 32})
++                        rows = [line.ljust(80) for line in lines]
++                        painted = '\n'.join(row[max(0,start-80*i):end-80*i].rstrip()
++                                            for i, row in enumerate(rows) if 80*i < end)
++                        self.assertEqual(painted, expected)
++                        tmux('send-keys', 'Enter' if len(keys) % 2 == 0 else 'C-S-c')
++                        if len(keys) % 2:
++                            self.assertEqual(tmux('display', '-p', '#{selection_present}').strip(), '1')
++                            tmux('send-keys', 'User526')
++                        self.assertEqual(tmux('display', '-p', '#{pane_in_mode}').strip(), '0')
++                        for name in ('5250-clipboard', '5250-primary'):
++                            for _ in range(50):
++                                copied = tmux('show-buffer', '-b', name)
++                                if copied != 'unchanged':
++                                    break
++                                time.sleep(.02)
++                            self.assertEqual(copied, painted)
++            finally:
++                tmux('kill-server')
++
++    def test_reverse_scrolled_clipped_and_inactive(self):
++        self.assertEqual(visible_range('80 24 100 6 0 28 97 19 97'.split()), (259, 268))
++        self.assertEqual(visible_range('80 24 100 6 0 28 90 19 97'.split()), (0, 259))
++        for state in ('80 24 100 6 1 28 97 19 97', '80 24 0 0 0 2 1 2 1',
++                      '80 24 0 0 0', '79 24 0 0 0 2 1 9 2'):
++            self.assertIsNone(visible_range(state.split()))
++
++    def test_blanks_follow_scroll_and_reject_unsafe_boundaries(self):
++        f = Fields()
++        self.assertEqual(f.boundaries(81, 84), {})
++        f.clear(0, 1919)
++        f.write(81, 'ABC'.encode('cp037'))
++        self.assertEqual(f.boundaries(81, 84), {80: 33, 84: 32})
++        for partial in [(82, 83), (81, 83), (82, 84)]:
++            self.assertEqual(f.boundaries(*partial), {})
++        f.move(80, 1919, 0)
++        self.assertEqual(f.boundaries(1, 4), {0: 33, 4: 32})
++        self.assertEqual(f.boundaries(2, 3), {})
++        f.move(1839, 0, 1919)
++        self.assertEqual(f.boundaries(81, 84), {80: 33, 84: 32})
++        self.assertEqual(f.boundaries(0, 3), {})
++        self.assertEqual(f.boundaries(1910, 1920), {})
+diff --git a/tests/test_shortcuts.py b/tests/test_shortcuts.py
+index 5f9b13f67d3d4c315acf66c8679b1ddbc152a6e4..1c10150a3b496bf8086a6c93255d94843f80d3c7 100644
+--- a/tests/test_shortcuts.py
++++ b/tests/test_shortcuts.py
+@@ -21,6 +21,11 @@ def translated(*codes):
+ 
+ 
+ class Shortcuts(unittest.TestCase):
++    def test_keypad_tab_matches_f15_and_keeps_plus_minus_separate(self):
++        self.assertEqual(translated(0x58), b'\x1b[525~')
++        self.assertEqual(translated(0x7C), translated(0x12, 0x17, 0x92))
++        self.assertEqual(translated(0x7C, 0x7B), b'\x1b[1;2R+')
++
+     def test_clipboard_ctrl_shift_chords_and_no_modifier_leak(self):
+         for shift, release in ((0x12, 0x92), (0x59, 0xD9)):
+             for code, char in ((0x21, 'c'), (0x2A, 'v'), (0x1C, 'a'), (0x22, 'x')):
+diff --git a/tests/test_vim_editing.py b/tests/test_vim_editing.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d9859ec7719785b87c12290c549ea5caaf754c71
+--- /dev/null
++++ b/tests/test_vim_editing.py
+@@ -0,0 +1,114 @@
++"""Synthetic input only: outer terminal -> real tmux -> real Vim."""
++import fcntl
++import os
++from pathlib import Path
++from unittest.mock import patch
++import pty
++import select
++import shlex
++import struct
++import subprocess
++import termios
++import tempfile
++import threading
++import time
++import unittest
++
++from test_console_fixes import bridge
++
++ROOT = Path(__file__).resolve().parents[1]
++
++
++class VimEditing(unittest.TestCase):
++    def test_backspace_and_delete_through_outer_tmux_client(self):
++        with tempfile.TemporaryDirectory() as directory:
++            base = Path(directory)
++            fixture = base / 'fixture'
++            fixture.write_text('abcXYZ\nsecond\n')
++            startup = base / 'startup.vim'
++            startup.write_text(
++                'source ' + str(ROOT / 'config/vim-console.vim') + '\n'
++                'set ttimeout ttimeoutlen=100\n'
++                'call cursor(1, 4)\n'
++                "call writefile(['ready'], '" + str(base / 'ready') + "')\n"
++                'startinsert\n')
++            subprocess.run(['tic', '-o', str(base / 'terminfo'),
++                            str(ROOT / '5250enhanced.terminfo')], check=True)
++            env = {**os.environ, 'TWINAXTERM': 'y'}
++            socket = str(base / 'socket')
++            master, slave = pty.openpty()
++            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))
++            attrs = termios.tcgetattr(slave)
++            attrs[6][termios.VERASE] = b'\x08'
++            termios.tcsetattr(slave, termios.TCSANOW, attrs)
++            client = None
++            stop = threading.Event()
++            def drain_display():
++                while not stop.is_set():
++                    if select.select([master], [], [], .1)[0]:
++                        try:
++                            os.read(master, 65536)
++                        except OSError:
++                            return
++            display = threading.Thread(target=drain_display, daemon=True)
++            display.start()
++            try:
++                command = shlex.join(['vi', '-u', 'NONE', '-i', 'NONE', '-n',
++                                      '-S', str(startup), str(fixture)])
++                subprocess.run(['tmux', '-S', socket, '-f', str(ROOT / 'config/tmux.conf'),
++                                'new-session', '-d', '-s', 'verify', command],
++                               env=env, check=True)
++                client = subprocess.Popen(['tmux', '-S', socket, 'attach', '-t', 'verify'],
++                    stdin=slave, stdout=slave, stderr=slave,
++                    env={**env, 'TERM': '5250enhanced', 'TERMINFO': str(base / 'terminfo')})
++                deadline = time.monotonic() + 5
++                while not (base / 'ready').exists():
++                    if time.monotonic() > deadline:
++                        self.fail('Vim did not become ready')
++                    time.sleep(.05)
++                time.sleep(.2)
++                # Use the real scan-code translator, not idealized ANSI input.
++                class Sink:
++                    def stdin_read(self, value): os.write(master, value.encode())
++                terminal = bridge.VT52_to_5250(0, 'ENHANCED_US_PC', 5000, 'cp037', False, True)
++                with patch.object(bridge, 'interceptors', [Sink()] * 7, create=True):
++                    for code in (0x61, 0x6A, 0x60, 0x63):
++                        terminal.processScanCode(code)
++                        time.sleep(.1)
++                # Erase before the insert start, then forward-delete X, insert Q.
++                os.write(master, b'\x08\x1b[3~Q')
++                time.sleep(.2)
++                # Join the next line using Backspace at column one.
++                os.write(master, b'\x1b')
++                time.sleep(.2)
++                os.write(master, b'2G0i\x08')
++                time.sleep(.2)
++                # Forward Delete in Normal mode removes the initial a.
++                os.write(master, b'\x1b')
++                time.sleep(.2)
++                os.write(master, b'0\x1b[3~:wq\r')
++                try:
++                    client.wait(timeout=5)
++                except subprocess.TimeoutExpired:
++                    screen = subprocess.check_output(['tmux', '-S', socket, 'capture-pane', '-p'])
++                    self.fail('Synthetic Vim screen: ' + repr(screen))
++                self.assertEqual(fixture.read_text(), 'bQYZsecond\n')
++            finally:
++                subprocess.run(['tmux', '-S', socket, 'kill-server'],
++                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++                if client is not None and client.poll() is None:
++                    client.wait(timeout=3)
++                stop.set()
++                display.join(timeout=1)
++                os.close(master)
++                os.close(slave)
++
++    def test_vim_defaults_are_console_scoped(self):
++        for console in ('', 'y'):
++            with tempfile.TemporaryDirectory() as directory:
++                result = Path(directory) / 'options'
++                subprocess.run(['vi', '-u', 'NONE', '-i', 'NONE', '-n', '-es',
++                    '-S', str(ROOT / 'config/vim-console.vim'),
++                    '-c', "call writefile([&backspace], '" + str(result) + "')",
++                    '-c', 'qa!'], check=True, env={**os.environ, 'TWINAXTERM': console})
++                self.assertEqual(result.read_text().strip(), 'indent,eol,start' if console else '')

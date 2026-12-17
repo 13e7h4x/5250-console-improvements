@@ -1,0 +1,545 @@
+From 5e011755af39fdead62ceb48cccac6b49b9ef10e Mon Sep 17 00:00:00 2001
+From: 13e7h4x <28906286+13e7h4x@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:05:23 -0500
+Subject: [PATCH 4/7] Repair navigation, modifiers, Vim editing and clipboard
+ key sequences
+
+
+diff --git a/5250_terminal.py b/5250_terminal.py
+index bc6f721b9c36ec5f511fc915d325efe5d5fe14e4..3cf92ebd7e5358a56005242f81231bf30261bd4a 100644
+--- a/5250_terminal.py
++++ b/5250_terminal.py
+@@ -1153,6 +1153,23 @@ for _index, _code in enumerate(ENHANCED_FUNCTION_KEYS):
+     scancodeDictionaries['ENHANCED_US_PC'][_code] = _entry
+ scancodeDictionaries['ENHANCED_US_PC']['FUNCTION_KEYS'] = ENHANCED_FUNCTION_KEYS
+ 
++# Dedicated editing cluster, not the numeric keypad's 7 and 1 keys.
++# The blank key with ErInp on its front occupies the PC End position.
++scancodeDictionaries['ENHANCED_US_PC']['NAVIGATION_KEYS'] = {
++    0x6E: 'H', 0x65: 'F', 0x64: '3~', 0x67: '2~', 0x6F: '5~', 0x6D: '6~',
++    0x63: 'A', 0x60: 'B', 0x6A: 'C', 0x61: 'D',
++}
++for _code, _final in scancodeDictionaries['ENHANCED_US_PC']['NAVIGATION_KEYS'].items():
++    _parameter = _final[:-1] if _final.endswith('~') else '1'
++    scancodeDictionaries['ENHANCED_US_PC'][_code] = [
++        '\x1b[' + _final, '\x1b[' + _parameter + ';2' + _final[-1],
++        '\x1b[' + _parameter + ';3' + _final[-1], '\x1b[' + _parameter + ';5' + _final[-1],
++    ]
++scancodeDictionaries['ENHANCED_US_PC'][0x62] = ['\x0c'] * 4  # Clear / Pause position
++scancodeDictionaries['ENHANCED_US_PC']['CLIPBOARD_KEYS'] = {
++    0x21: 'c', 0x2A: 'v', 0x1C: 'a', 0x22: 'x',
++}
++
+ # Add a scancode mapping variant which requires use of the custom
+ # terminfo file.
+ #
+@@ -2417,6 +2434,17 @@ class MyPrompt(cmd.Cmd):
+         self.stdout.write(json.dumps(snapshot, sort_keys=True) + '\n')
+         self.stdout.flush()
+ 
++    def do_keyboardstate(self, inp):
++        """Show modifier flags and aggregate modifier-event counts only."""
++        self.stdout.write(json.dumps(term[cmd.Cmd.activeTerminal].keyboardState(), sort_keys=True) + '\n')
++        self.stdout.flush()
++
++    def do_resetmodifiers(self, inp):
++        """Clear transient host modifiers; preserve Caps Lock and applications."""
++        term[cmd.Cmd.activeTerminal].clearModifiers()
++        self.stdout.write('Transient keyboard modifiers cleared.\n')
++        self.stdout.flush()
++
+     def do_python(self, _):
+         """Enter a Python interpreter (read-eval-print loop).
+ 
+@@ -3061,9 +3089,48 @@ class VT52_to_5250():
+     # ASCII and sending to the shell
+     def processScanCode(self, scancode):
+         global interceptors
++        if not hasattr(self, 'modifierEvents'):
++            self.modifierEvents = {}
++        for group in ('CTRL_PRESS', 'CTRL_RELEASE', 'ALT_PRESS', 'ALT_RELEASE',
++                      'SHIFT_PRESS', 'SHIFT_RELEASE'):
++            if scancode in self.scancodeDictionary[group]:
++                self.modifierEvents[group] = self.modifierEvents.get(group, 0) + 1
++                break
++        navigation = self.scancodeDictionary.get('NAVIGATION_KEYS', {})
++        if self.isControlEnabled and self.isShiftEnabled:
++            clipboard = self.scancodeDictionary.get('CLIPBOARD_KEYS', {})
++            sequence = ('\x1b[' + str(ord(clipboard[scancode])) + ';6u'
++                        if scancode in clipboard else
++                        '\x1f' if scancode == 0x4E and clipboard else None)
++            if sequence is not None:
++                interceptors[self.destinationAddr].stdin_read(sequence)
++                if not self.scancodeDictionary['CTRL_RELEASE']:
++                    self.isControlEnabled = 0
++                self.isExtraEnabled = 0
++                return
++        if scancode in navigation:
++            # Xterm modifier encoding; Caps Lock never alters navigation.
++            modifier = (1 + bool(self.isShiftEnabled) +
++                        2 * bool(self.isAltEnabled) + 4 * bool(self.isControlEnabled))
++            final = navigation[scancode]
++            parameter = final[:-1] if final.endswith('~') else '1'
++            sequence = ('\x1b[' + final if modifier == 1 else
++                        '\x1b[' + parameter + ';' + str(modifier) + final[-1])
++            interceptors[self.destinationAddr].stdin_read(sequence)
++            if not self.scancodeDictionary['CTRL_RELEASE']:
++                self.isControlEnabled = 0
++            if not self.scancodeDictionary['ALT_RELEASE']:
++                self.isAltEnabled = 0
++            self.isExtraEnabled = 0
++            return
+         # Caps Lock only affects character keys. Unsupported Ctrl/Alt chords
+         # produce no input, but still consume a make-only modifier.
+         if scancode in self.scancodeDictionary.get('FUNCTION_KEYS', ()):
++            if self.isShiftEnabled and scancode in ENHANCED_FUNCTION_KEYS[:4]:
++                # F13-F16 are reserved console actions. They also provide
++                # recovery from a modifier release swallowed by a local mode.
++                self.isControlEnabled = 0
++                self.isAltEnabled = 0
+             if not self.isControlEnabled and not self.isAltEnabled:
+                 interceptors[self.destinationAddr].stdin_read(
+                     self.scancodeDictionary[scancode][bool(self.isShiftEnabled)])
+@@ -3157,6 +3224,11 @@ class VT52_to_5250():
+                 return
+ 
+             else:
++                control_active = self.isControlEnabled
++                if control_active and not self.scancodeDictionary['CTRL_RELEASE']:
++                    # Consume make-only Ctrl even if Shift/Caps selects another
++                    # mapping branch. It must never leak onto the following key.
++                    self.isControlEnabled = 0
+                 if \
+                         (self.isShiftEnabled and not self.isCapsLockEnabled) \
+                         or \
+@@ -3174,7 +3246,7 @@ class VT52_to_5250():
+                         interceptors[self.destinationAddr].stdin_read(
+                             self.scancodeDictionary[scancode][1])
+ 
+-                elif self.isControlEnabled:
++                elif control_active:
+                     # CTRL+key
+                     if len(self.scancodeDictionary['CTRL_RELEASE']) == 0:
+                         # needed if you use a non-break key for CONTROL
+@@ -3237,6 +3309,21 @@ class VT52_to_5250():
+         self.isExtraEnabled = 0
+         return
+ 
++    def clearModifiers(self):
++        self.isControlEnabled = 0
++        self.isAltEnabled = 0
++        self.isShiftEnabled = 0
++        self.isExtraEnabled = 0
++
++    def keyboardState(self):
++        return {
++            'ctrl': bool(self.isControlEnabled),
++            'alt': bool(self.isAltEnabled),
++            'shift': bool(self.isShiftEnabled),
++            'caps_lock': bool(self.isCapsLockEnabled),
++            'modifier_events': dict(getattr(self, 'modifierEvents', {})),
++        }
++
+     # VT52 escape sequences implemented as 5250 commands and other 5250
+     # management commands
+     #
+diff --git a/5250enhanced.terminfo b/5250enhanced.terminfo
+index b79120c2e18fa4e9a0442fd2c5e59654d1d3c017..6c38902a4d14ba3d85e84860fe72f04bff9c3554 100644
+--- a/5250enhanced.terminfo
++++ b/5250enhanced.terminfo
+@@ -1,5 +1,10 @@
+ 5250enhanced|5250 Enhanced keyboard with VT52 display,
+     kbs=^H,
++    khome=\E[H, kend=\E[F,
++    kHOM=\E[1;2H, kEND=\E[1;2F,
++    kdch1=\E[3~, kDC=\E[3;2~,
++    kich1=\E[2~, kIC=\E[2;2~, kpp=\E[5~, knp=\E[6~,
++    kcuu1=\E[A, kcud1=\E[B, kcuf1=\E[C, kcub1=\E[D,
+     kf1=\EOP, kf2=\EOQ, kf3=\EOR, kf4=\EOS,
+     kf5=\E[15~, kf6=\E[17~, kf7=\E[18~, kf8=\E[19~,
+     kf9=\E[20~, kf10=\E[21~, kf11=\E[23~, kf12=\E[24~,
+diff --git a/config/readline.inputrc b/config/readline.inputrc
+index 903c307acd636b299182d9c6ed0770a8a7d00cf7..c8024eac6f378bed1831e1c67601a871a1c73a73 100644
+--- a/config/readline.inputrc
++++ b/config/readline.inputrc
+@@ -1,3 +1,22 @@
+ # The current VT52 renderer does not implement bracketed paste.
+ $include /etc/inputrc
+ set enable-bracketed-paste off
++$if term=tmux-256color
++# tmux consumes the application modes; the VT52 bridge never sees them.
++set enable-bracketed-paste on
++$endif
++
++# Distinct backward erase and forward Delete.
++"\C-h": backward-delete-char
++"\C-?": backward-delete-char
++"\e[3~": delete-char
++
++# Home/End from the Enhanced console and common tmux terminal profiles.
++"\e[H": beginning-of-line
++"\e[F": end-of-line
++"\eOH": beginning-of-line
++"\eOF": end-of-line
++"\e[1~": beginning-of-line
++"\e[4~": end-of-line
++"\e[7~": beginning-of-line
++"\e[8~": end-of-line
+diff --git a/config/vim-console.vim b/config/vim-console.vim
+new file mode 100644
+index 0000000000000000000000000000000000000000..06ef86f5ab4d1a4bd1e89b9ad5f663f8ca73fbfb
+--- /dev/null
++++ b/config/vim-console.vim
+@@ -0,0 +1,6 @@
++" Console defaults; source from the system's optional vimrc.local.
++" User vimrc settings loaded afterward can override this preference.
++if !empty($TWINAXTERM)
++  set nocompatible
++  set backspace=indent,eol,start
++endif
+diff --git a/docs/NAVIGATION-KEYS.md b/docs/NAVIGATION-KEYS.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..effc53ebdd743e085e74391ee39620f6ae282f16
+--- /dev/null
++++ b/docs/NAVIGATION-KEYS.md
+@@ -0,0 +1,105 @@
++# Editing keys on the Enhanced keyboard
++
++The Enhanced profile also maps Insert, PageUp/PageDown and Clear, and
++uses complete CSI arrow sequences with modifier support. See the current
++[keyboard and clipboard behavior](CLIPBOARD.md). Earlier VT52 arrow
++mapping notes below describe the preceding accepted baseline.
++
++The `ENHANCED_US_PC` preset maps the dedicated editing-cluster Home key
++(scan code 6E) to Home and the blank key marked ErInp on its front (scan
++code 65, at the PC End position) to End. These positions agree with IBM's
++[Enhanced keyboard scan-code diagram, SC41-5605, PDF page 64](https://public.dhe.ibm.com/systems/power/docs/systemi/v5r4/en_US/sc415605.pdf#page=64).
++
++The original `ENHANCED_US` preset left this editing block unmapped. It is
++preserved for existing upstream users; the fix belongs to our PC preset.
++Numeric-keypad 7 and 1 remain numeric keys.
++
++Plain Home/End emit `ESC [ H` and `ESC [ F`, with matching `khome` and `kend`
++terminfo capabilities. Modified keys use xterm-style modifier parameters,
++including Shift, Ctrl, Alt, and their combinations. Caps Lock does not
++change their identities. A make-only Ctrl state is consumed by navigation
++just as it is by normal shortcut input, avoiding another stuck modifier.
++
++The application determines the final action. Home/End normally move to the
++start/end of a line; Ctrl+Home/End conventionally address a document or
++buffer boundary in supporting applications. Selection with Shift depends
++on application support; Bash Readline does not become a graphical selection
++editor merely because a shifted key is available.
++
++Readline settings explicitly recognize CSI, SS3, and common tilde-style
++Home/End encodings, accommodating tmux's application-side terminal profile.
++The custom outer terminfo retains VT52 display capabilities.
++
++Fifteen Linux tests pass. Navigation coverage includes both dedicated keys,
++all eight modifier combinations with Caps Lock on and off, Ctrl consumption,
++unchanged original/keypad mappings, curses recognition of plain and shifted
++keys, and actual Bash Readline editing through a pseudo-terminal. Physical
++key acceptance was subsequently reported by the user: both keys move as
++expected, but input initially behaved as if Ctrl or Alt remained held.
++Tapping both modifiers cleared that state. This establishes a modifier-state
++problem, not confirmed file corruption or a rendering failure.
++
++## Modifier recovery
++
++A separate mapped-key branch could leave make-only Ctrl active when Shift
++or Caps Lock selected the shifted mapping. That branch now consumes Ctrl
++even when its control variant is not used. Reserved F13-F24 console actions
++also clear stale Ctrl/Alt before sending their function-key sequence; they
++retain Shift until its release event, so continued console switching works.
++These reserved actions take priority over Ctrl/Alt-modified variants of
++those twelve keys.
++
++The local control commands `keyboardstate` and `resetmodifiers` provide
++diagnosis and recovery without restarting an editor. The first returns
++modifier flags and aggregate make/break counts only; no ordinary key values
++or typed text are stored. The second clears transient modifiers while
++preserving Caps Lock and applications. Seventeen tests pass, including the
++Ctrl/Shift branch and recovery through each reserved console key.
++
++Native calculator entry/exit with Alt+F1 may swallow a modifier release,
++but that trigger has not been established by a physical event test. The
++new counters allow that test without recording keyboard content. Do not
++report the native-mode Alt cause as fixed until measured.
++
++The subsequent physical calculator entry/exit test left Ctrl, Alt and Shift
++clear, with no host modifier events counted. It did not reproduce the latch.
++
++## Backspace, Delete and Vim
++
++The dedicated Delete key (scan 64) now emits `ESC [ 3 ~`, with matching
++`kdch1` and shifted `kDC` terminfo capabilities. It uses the same modifier
++handling as Home/End. Backspace retains Ctrl-H; the outer terminfo and tty
++erase setting agree. tmux translates to its application-side terminal
++profile. Changing Backspace to forward Delete would conflate two keys.
++
++Readline explicitly binds Ctrl-H and DEL to backward erase and `ESC [ 3 ~`
++to forward delete. A real outer-client/tmux/Vim test verifies backward erase
++past the Insert-mode starting point, joining lines, and forward Delete in
++both Insert and Normal modes. Only synthetic test text is used.
++
++The Pi originally had Vim Tiny, with no expression evaluation. Install the
++standard `vim` package for the conditional console configuration. On Debian,
++source `config/vim-console.vim` from `/etc/vim/vimrc.local` using the absolute
++checkout path. That file applies only when `TWINAXTERM` is set. It selects
++`nocompatible` (enabling escape-sequence keys in Insert mode) and
++`backspace=indent,eol,start`. User vimrc settings loaded later can override
++these defaults. Ordinary SSH editors are unaffected by this configuration.
++
++An already running editor retains its settings. To update it manually,
++execute `:set nocompatible backspace=indent,eol,start`, or reopen Vim after
++saving. Deployment never injects editor commands or closes unsaved buffers.
++The package upgrade affects future `vi` launches; the running Tiny process
++continues until closed. Nineteen Linux regression tests pass.
++
++Physical follow-up: arrows inserted capital A/B/C/D only in the editor that
++was already running before the upgrade. The user confirmed that a new Vim
++instance works correctly. The existing VT52 arrow mappings are retained.
++The tmux/Vim regression now feeds all four arrows through the actual
++scan-code translator while in Insert mode before testing backward/forward
++deletion, rather than testing only idealized escape-sequence input.
++
++## Calculator
++
++The user confirmed that Alt+F1 toggles the 3486's native calculator off.
++This is handled locally by the terminal, independently of these host key
++mappings.
+diff --git a/tests/test_console_fixes.py b/tests/test_console_fixes.py
+index e7186ceeba13f1498bb11f61311e989f6c48576d..24339d356bbb91133b8184ed29e6c6827f099904 100644
+--- a/tests/test_console_fixes.py
++++ b/tests/test_console_fixes.py
+@@ -128,7 +128,7 @@ class ConsoleFixes(unittest.TestCase):
+         terminal = bridge.VT52_to_5250(0, 'ENHANCED_US_PC', 10000, 'cp037', False, True)
+         terminal.processScanCode(0x11)
+         terminal.processScanCode(0x12)
+-        terminal.processScanCode(0x07)
++        terminal.processScanCode(0x27)  # F17 is outside reserved console actions.
+         terminal.processScanCode(0x92)
+         terminal.processScanCode(0x22)
+         self.assertEqual(sink.values, ['x'])
+diff --git a/tests/test_navigation_keys.py b/tests/test_navigation_keys.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ff2102c49d14ec795057304c1f1b6929696af0a0
+--- /dev/null
++++ b/tests/test_navigation_keys.py
+@@ -0,0 +1,139 @@
++import json
++import os
++import pty
++import subprocess
++import sys
++import tempfile
++import time
++from unittest.mock import patch
++import unittest
++
++from test_console_fixes import ROOT, bridge
++
++
++class NavigationKeys(unittest.TestCase):
++    def test_reserved_console_keys_recover_stale_ctrl_and_alt(self):
++        class Sink:
++            def __init__(self): self.values = []
++            def stdin_read(self, value): self.values.append(value)
++        for code in bridge.ENHANCED_FUNCTION_KEYS[:4]:
++            sink = Sink()
++            terminal = bridge.VT52_to_5250(0, 'ENHANCED_US_PC', 5000, 'cp037', False, True)
++            terminal.isControlEnabled = terminal.isAltEnabled = 1
++            with patch.object(bridge, 'interceptors', [sink] * 7):
++                terminal.processScanCode(0x12)
++                terminal.processScanCode(code)
++                terminal.processScanCode(0x92)
++                terminal.processScanCode(0x22)
++            self.assertEqual(sink.values, [bridge.scancodeDictionaries['ENHANCED_US_PC'][code][1], 'x'])
++            self.assertFalse(terminal.isControlEnabled)
++            self.assertFalse(terminal.isAltEnabled)
++
++    def test_shifted_key_consumes_make_only_ctrl_and_recovery_preserves_caps(self):
++        class Sink:
++            def __init__(self): self.values = []
++            def stdin_read(self, value): self.values.append(value)
++        sink = Sink()
++        terminal = bridge.VT52_to_5250(0, 'ENHANCED_US_PC', 5000, 'cp037', False, True)
++        with patch.object(bridge, 'interceptors', [sink] * 7):
++            terminal.processScanCode(0x11)
++            terminal.processScanCode(0x12)
++            terminal.processScanCode(0x34)
++            terminal.processScanCode(0x92)
++            terminal.processScanCode(0x22)
++        self.assertEqual(sink.values, ['G', 'x'])
++        self.assertFalse(terminal.isControlEnabled)
++        terminal.isCapsLockEnabled = True
++        terminal.isControlEnabled = terminal.isAltEnabled = terminal.isShiftEnabled = 1
++        terminal.clearModifiers()
++        state = terminal.keyboardState()
++        self.assertEqual([state[name] for name in ('ctrl', 'alt', 'shift')], [False] * 3)
++        self.assertTrue(state['caps_lock'])
++        self.assertEqual(state['modifier_events'], {'CTRL_PRESS': 1, 'SHIFT_PRESS': 1, 'SHIFT_RELEASE': 1})
++
++    def test_navigation_backspace_delete_edit_a_readline_input_line(self):
++        master, slave = pty.openpty()
++        reader = None
++        try:
++            reader = subprocess.Popen(['bash', '--noprofile', '--norc', '-c',
++                'printf "READY\\n" >&2; IFS= read -e line; printf "%s" "$line"'],
++                stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
++                env={**os.environ, 'INPUTRC': str(ROOT / 'config/readline.inputrc'),
++                     'HISTFILE': '/dev/null', 'TERM': 'xterm'})
++            self.assertEqual(reader.stderr.readline().strip(), b'READY')
++            time.sleep(.05)
++            os.write(master, b'middleX\x08\x1b[H!\x1b[H\x1b[3~start-\x1b[F-finish\r')
++            result, error = reader.communicate(timeout=3)
++            self.assertEqual(reader.returncode, 0, error)
++            self.assertEqual(result, b'start-middle-finish')
++        finally:
++            if reader is not None and reader.poll() is None:
++                reader.kill()
++                reader.wait()
++            os.close(master)
++            os.close(slave)
++
++    def test_home_end_modifiers_caps_and_make_only_ctrl(self):
++        class Sink:
++            def __init__(self): self.values = []
++            def stdin_read(self, value): self.values.append(value)
++        for caps in (False, True):
++            for bits in range(8):
++                for code, final in ((0x6E, 'H'), (0x65, 'F'), (0x64, '3~'),
++                                    (0x67, '2~'), (0x6F, '5~'), (0x6D, '6~'),
++                                    (0x63, 'A'), (0x60, 'B'), (0x6A, 'C'), (0x61, 'D')):
++                    sink = Sink()
++                    terminal = bridge.VT52_to_5250(0, 'ENHANCED_US_PC', 5000, 'cp037', False, True)
++                    terminal.isCapsLockEnabled = caps
++                    with patch.object(bridge, 'interceptors', [sink] * 7):
++                        if bits & 1: terminal.processScanCode(0x12)
++                        if bits & 2: terminal.processScanCode(0x19)
++                        if bits & 4: terminal.processScanCode(0x11)
++                        terminal.processScanCode(code)
++                        if bits & 1: terminal.processScanCode(0x92)
++                        if bits & 2: terminal.processScanCode(0x99)
++                        terminal.processScanCode(0x22)
++                    parameter = final[:-1] if final.endswith('~') else '1'
++                    sequence = ('\x1b[' + final if bits == 0 else
++                                '\x1b[' + parameter + ';' + str(bits + 1) + final[-1])
++                    self.assertEqual(sink.values, [sequence, 'X' if caps else 'x'])
++                    self.assertFalse(terminal.isControlEnabled)
++        original = bridge.scancodeDictionaries['ENHANCED_US']
++        self.assertNotIn(0x6E, original)
++        self.assertNotIn(0x65, original)
++        self.assertNotIn(0x64, original)
++        self.assertEqual(bridge.scancodeDictionaries['ENHANCED_US_PC'][0x6C][0], '7')
++        self.assertEqual(bridge.scancodeDictionaries['ENHANCED_US_PC'][0x69][0], '1')
++
++    def test_terminfo_recognizes_plain_and_shifted_navigation(self):
++        with tempfile.TemporaryDirectory() as directory:
++            subprocess.run(['tic', '-o', directory, str(ROOT / '5250enhanced.terminfo')], check=True)
++            master, slave = pty.openpty()
++            reader = None
++            try:
++                reader = subprocess.Popen([sys.executable, '-c',
++                    'import curses,json,sys; screen=curses.initscr(); curses.raw(); '
++                    'screen.keypad(True); screen.timeout(2000); '
++                    'print("READY",file=sys.stderr,flush=True); '
++                    'keys=[curses.keyname(screen.getch()).decode() for _ in range(6)]; '
++                    'curses.endwin(); print(json.dumps(keys),file=sys.stderr,flush=True)'],
++                    stdin=slave, stdout=slave, stderr=subprocess.PIPE, text=True,
++                    env={**os.environ, 'TERMINFO': directory, 'TERM': '5250enhanced'})
++                self.assertEqual(reader.stderr.readline().strip(), 'READY')
++                keys = bridge.scancodeDictionaries['ENHANCED_US_PC']
++                os.write(master, ''.join(keys[code][slot] for slot in (0, 1)
++                                        for code in (0x6E, 0x65, 0x64)).encode())
++                _, result = reader.communicate(timeout=5)
++                self.assertEqual(reader.returncode, 0, result)
++                self.assertEqual(json.loads(result), ['KEY_HOME', 'KEY_END', 'KEY_DC',
++                                                      'KEY_SHOME', 'KEY_SEND', 'KEY_SDC'])
++            finally:
++                if reader is not None and reader.poll() is None:
++                    reader.kill()
++                    reader.wait()
++                os.close(master)
++                os.close(slave)
++
++
++if __name__ == '__main__':
++    unittest.main()
+diff --git a/tests/test_shortcuts.py b/tests/test_shortcuts.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..5f9b13f67d3d4c315acf66c8679b1ddbc152a6e4
+--- /dev/null
++++ b/tests/test_shortcuts.py
+@@ -0,0 +1,71 @@
++"""PC shortcut scan-code translation and actual Bash Readline editing."""
++import os
++import pty
++import subprocess
++import time
++from unittest.mock import patch
++import unittest
++
++from test_console_fixes import ROOT, bridge
++
++
++def translated(*codes):
++    class Sink:
++        def __init__(self): self.values = []
++        def stdin_read(self, value): self.values.append(value)
++    sink = Sink()
++    terminal = bridge.VT52_to_5250(0, 'ENHANCED_US_PC', 5000, 'cp037', False, True)
++    with patch.object(bridge, 'interceptors', [sink] * 7, create=True):
++        for code in codes: terminal.processScanCode(code)
++    return ''.join(sink.values).encode()
++
++
++class Shortcuts(unittest.TestCase):
++    def test_clipboard_ctrl_shift_chords_and_no_modifier_leak(self):
++        for shift, release in ((0x12, 0x92), (0x59, 0xD9)):
++            for code, char in ((0x21, 'c'), (0x2A, 'v'), (0x1C, 'a'), (0x22, 'x')):
++                self.assertEqual(translated(0x11, shift, code, release, 0x15),
++                                 ('\x1b[' + str(ord(char)) + ';6uq').encode())
++        self.assertEqual(translated(0x12, 0x67, 0x92), b'\x1b[2;2~')
++        self.assertEqual(translated(0x62), b'\x0c')
++        self.assertEqual(translated(0x11, 0x12, 0x4E, 0x92), b'\x1f')
++
++    def test_bash_kill_yank_undo_navigation_and_clear_preserve_expected_input(self):
++        ctrl = lambda code: translated(0x11, code)
++        w, k, u, y = [ctrl(code) for code in (0x1D, 0x42, 0x3C, 0x35)]
++        a, e, f = [ctrl(code) for code in (0x1C, 0x24, 0x2B)]
++        undo = translated(0x11, 0x12, 0x4E, 0x92)
++        cases = [
++            ('previous word', b'alpha beta' + w, b'alpha '),
++            ('kill to end', b'alpha beta' + a + f * 6 + k, b'alpha '),
++            ('kill to beginning', b'alpha beta' + a + f * 6 + u, b'beta'),
++            ('yank previous word', b'alpha beta' + w + y, b'alpha beta'),
++            ('yank killed end', b'alpha beta' + a + f * 6 + k + y, b'alpha beta'),
++            ('yank killed beginning', b'alpha beta' + u + y, b'alpha beta'),
++            ('undo last edit', b'alpha beta' + w + undo, b'alpha beta'),
++            ('beginning and end', b'middle' + a + b'start-' + e + b'-end', b'start-middle-end'),
++            ('Ctrl+L clear', b'synthetic' + ctrl(0x4B), b'synthetic'),
++            ('Clear position', b'synthetic' + translated(0x62), b'synthetic'),
++        ]
++        for name, data, expected in cases:
++            with self.subTest(name=name):
++                master, slave = pty.openpty()
++                process = None
++                try:
++                    process = subprocess.Popen(['bash', '--noprofile', '--norc', '-c',
++                        'printf "READY\\n" >&2; IFS= read -e line; printf "%s" "$line"'],
++                        stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
++                        env={**os.environ, 'INPUTRC': str(ROOT / 'config/readline.inputrc'),
++                             'HISTFILE': '/dev/null', 'TERM': 'xterm'})
++                    self.assertEqual(process.stderr.readline().strip(), b'READY')
++                    time.sleep(.03)
++                    os.write(master, data + b'\r')
++                    result, error = process.communicate(timeout=3)
++                    self.assertEqual(process.returncode, 0, error)
++                    self.assertEqual(result, expected)
++                finally:
++                    if process is not None and process.poll() is None:
++                        process.kill()
++                        process.wait()
++                    os.close(master)
++                    os.close(slave)

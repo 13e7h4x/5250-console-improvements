@@ -1,0 +1,214 @@
+From e1d880bece7b6186df91b02dd21a57d6946b6cd9 Mon Sep 17 00:00:00 2001
+From: 13e7h4x <28906286+13e7h4x@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:05:20 -0500
+Subject: [PATCH 2/7] Add Enhanced F1 through F24 sequences and matching
+ terminfo
+
+
+diff --git a/5250_terminal.py b/5250_terminal.py
+index c2c5f83cf0599f23a4f248773c6b6f03fb0fe8f6..2241f08b925c33ccd453fde2ff40e0fbde159033 100644
+--- a/5250_terminal.py
++++ b/5250_terminal.py
+@@ -1141,6 +1141,18 @@ scancodeDictionaries['ENHANCED_US_PC'].update({
+     'CAPS_LOCK': [0x14],
+ })
+ 
++# Each entry is copied: the upstream preset retains its original behavior.
++ENHANCED_FUNCTION_KEYS = (0x07, 0x0F, 0x17, 0x1F, 0x27, 0x2F,
++                          0x37, 0x3F, 0x47, 0x4F, 0x56, 0x5E)
++for _index, _code in enumerate(ENHANCED_FUNCTION_KEYS):
++    _entry = list(scancodeDictionaries['ENHANCED_US_PC'][_code])
++    if _index < 4:
++        _entry[1] = '\x1b[1;2' + 'PQRS'[_index]
++    else:
++        _entry[1] = _entry[0][:-1] + ';2~'
++    scancodeDictionaries['ENHANCED_US_PC'][_code] = _entry
++scancodeDictionaries['ENHANCED_US_PC']['FUNCTION_KEYS'] = ENHANCED_FUNCTION_KEYS
++
+ # Add a scancode mapping variant which requires use of the custom
+ # terminfo file.
+ #
+@@ -3010,6 +3022,18 @@ class VT52_to_5250():
+     # ASCII and sending to the shell
+     def processScanCode(self, scancode):
+         global interceptors
++        # Caps Lock only affects character keys. Unsupported Ctrl/Alt chords
++        # produce no input, but still consume a make-only modifier.
++        if scancode in self.scancodeDictionary.get('FUNCTION_KEYS', ()):
++            if not self.isControlEnabled and not self.isAltEnabled:
++                interceptors[self.destinationAddr].stdin_read(
++                    self.scancodeDictionary[scancode][bool(self.isShiftEnabled)])
++            if not self.scancodeDictionary['CTRL_RELEASE']:
++                self.isControlEnabled = 0
++            if not self.scancodeDictionary['ALT_RELEASE']:
++                self.isAltEnabled = 0
++            self.isExtraEnabled = 0
++            return
+         # Look for break keys
+         if scancode in self.scancodeDictionary['EXTRA']:
+             # Next char is extra
+diff --git a/5250enhanced.terminfo b/5250enhanced.terminfo
+new file mode 100644
+index 0000000000000000000000000000000000000000..b79120c2e18fa4e9a0442fd2c5e59654d1d3c017
+--- /dev/null
++++ b/5250enhanced.terminfo
+@@ -0,0 +1,9 @@
++5250enhanced|5250 Enhanced keyboard with VT52 display,
++    kbs=^H,
++    kf1=\EOP, kf2=\EOQ, kf3=\EOR, kf4=\EOS,
++    kf5=\E[15~, kf6=\E[17~, kf7=\E[18~, kf8=\E[19~,
++    kf9=\E[20~, kf10=\E[21~, kf11=\E[23~, kf12=\E[24~,
++    kf13=\E[1;2P, kf14=\E[1;2Q, kf15=\E[1;2R, kf16=\E[1;2S,
++    kf17=\E[15;2~, kf18=\E[17;2~, kf19=\E[18;2~, kf20=\E[19;2~,
++    kf21=\E[20;2~, kf22=\E[21;2~, kf23=\E[23;2~, kf24=\E[24;2~,
++    use=vt52,
+diff --git a/docs/FUNCTION-KEYS.md b/docs/FUNCTION-KEYS.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..a1b56236a6ca611f5b0037a2da94750d027069e5
+--- /dev/null
++++ b/docs/FUNCTION-KEYS.md
+@@ -0,0 +1,50 @@
++# F1–F24 mappings and verification
++
++F1–F12 go to the application. F13–F24 switch between the twelve protected Bash screens. See [screen and clipboard controls](CLIPBOARD.md).
++
++IBM documents this convention in its [5250 keyboard layout](https://www.ibm.com/docs/en/personal-communications/14.0.0?topic=assignments-default-key-functions-5250-layout); Microsoft's [5250 Enhanced keyboard table](https://learn.microsoft.com/en-us/host-integration-server/core/5250-client-standard-keyboard-map1) agrees.
++
++## Gaps addressed
++
++1. `ENHANCED_US_PC` now copies the twelve function-key entries and adds the shifted F13–F24 sequences. The original `ENHANCED_US` preset is preserved.
++2. Function keys in this preset use Shift independently of Caps Lock. Unsupported Ctrl/Alt+function chords emit no bytes and consume make-only modifiers, preventing a stuck Ctrl state.
++3. The managed Enhanced console now compiles and selects `TERM=5250enhanced`. This profile reports all 24 key sequences while retaining VT52 display capabilities.
++4. The new profile declares Ctrl-H Backspace, matching the Enhanced keyboard mapping. The older optional `5250converter` profile remains available for its existing users.
++
++## Application-facing sequences
++
++The Pi's installed xterm terminfo entry exposes the following `kf13`–`kf24` capabilities. Matching these is practical for applications while keeping the display-output capabilities based on VT52.
++
++`ESC` below represents byte 0x1b; the remaining characters are literal.
++
++| Logical key | Sequence |
++|---|---|
++| F13 | `ESC [ 1 ; 2 P` |
++| F14 | `ESC [ 1 ; 2 Q` |
++| F15 | `ESC [ 1 ; 2 R` |
++| F16 | `ESC [ 1 ; 2 S` |
++| F17 | `ESC [ 15 ; 2 ~` |
++| F18 | `ESC [ 17 ; 2 ~` |
++| F19 | `ESC [ 18 ; 2 ~` |
++| F20 | `ESC [ 19 ; 2 ~` |
++| F21 | `ESC [ 20 ; 2 ~` |
++| F22 | `ESC [ 21 ; 2 ~` |
++| F23 | `ESC [ 23 ; 2 ~` |
++| F24 | `ESC [ 24 ; 2 ~` |
++
++The [xterm function-key reference](https://www.invisible-island.net/xterm/xterm-function-keys.html) explains differences among terminal families; do not assume every emulator uses the same extended-key encoding.
++
++## Implementation details
++
++The derived preset copies its function-key entries before modifying them and handles their modifiers independently of Caps Lock. The managed launcher compiles the dedicated profile with `tic` and selects its login script for the Enhanced PC preset. Other presets retain their existing behavior.
++
++## Physical and software acceptance tests
++
++1. Verify both Shift keys' actual press/release behavior using a temporary, whitelisted in-memory function-key diagnostic. Do not save raw keyboard or terminal transcripts.
++2. Verify all twelve plain keys and twelve Shift chords individually; flag any terminal-local interception.
++3. Repeat with Caps Lock enabled: function-key identity must remain unchanged.
++4. Verify ordinary typing after each chord, and Ctrl+C followed by typing, to guard against a latched modifier.
++5. Verify a terminfo-aware application recognizes F1–F24, not only that the bridge emits bytes.
++6. Test each reserved key in the managed console and verify that it selects the intended screen.
++
++Implemented December 16, 2026. Eight automated Linux tests pass, including exact agreement between emitted keys and compiled terminfo, both Shift make/release pairs, Caps Lock independence, and Ctrl+C regression coverage. A curses application running in a pseudo-terminal recognized all 24 emitted sequences as F1–F24. These simulate keyboard events; all physical chords still need validation.
+diff --git a/tests/test_console_fixes.py b/tests/test_console_fixes.py
+index d6cc9b53558f5317c58e81f24f7f110ff9e1ba37..a93958eaec4bac7b1a896a70ee90a5a6b0dfcc55 100644
+--- a/tests/test_console_fixes.py
++++ b/tests/test_console_fixes.py
+@@ -1,9 +1,12 @@
+ import importlib.util
+ import json
+ import io
++import os
++import pty
+ from pathlib import Path
+ import sys
+ import subprocess
++import tempfile
+ import unittest
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+@@ -19,6 +22,76 @@ check_spec.loader.exec_module(privacy_check)
+ 
+ 
+ class ConsoleFixes(unittest.TestCase):
++    def test_function_keys_match_compiled_terminfo_with_caps_and_both_shifts(self):
++        class Sink:
++            def __init__(self): self.values = []
++            def stdin_read(self, value): self.values.append(value)
++        sink = Sink()
++        bridge.interceptors = [sink] * 7
++        terminal = bridge.VT52_to_5250(0, 'ENHANCED_US_PC', 10000, 'cp037', False, True)
++        terminal.transmitCommand = lambda *args: None
++        terminal.EOQ = lambda: None
++        with tempfile.TemporaryDirectory() as directory:
++            subprocess.run(['tic', '-o', directory, str(ROOT / '5250enhanced.terminfo')], check=True)
++            result = subprocess.run([sys.executable, '-c',
++                'import curses,json,sys; curses.setupterm("5250enhanced"); '
++                'print(json.dumps([curses.tigetstr("kf"+str(n)).decode() for n in range(1,25)] '
++                '+ [curses.tigetstr("kbs").decode()]))'],
++                env={**os.environ, 'TERMINFO': directory},
++                check=True, capture_output=True, text=True)
++            capabilities = json.loads(result.stdout)
++            master, slave = pty.openpty()
++            try:
++                reader = subprocess.Popen([sys.executable, '-c',
++                    'import curses,json,sys; '
++                    'screen=curses.initscr(); curses.raw(); screen.keypad(True); '
++                    'screen.timeout(2000); print("READY",file=sys.stderr,flush=True); '
++                    'keys=[screen.getch()-curses.KEY_F0 for _ in range(24)]; '
++                    'curses.endwin(); print(json.dumps(keys),file=sys.stderr,flush=True)'],
++                    stdin=slave, stdout=slave, stderr=subprocess.PIPE, text=True,
++                    env={**os.environ, 'TERMINFO': directory, 'TERM': '5250enhanced'})
++                self.assertEqual(reader.stderr.readline().strip(), 'READY')
++                os.write(master, ''.join(capabilities[:24]).encode())
++                _, decoded = reader.communicate(timeout=5)
++                self.assertEqual(reader.returncode, 0, decoded)
++                self.assertEqual(json.loads(decoded), list(range(1, 25)))
++            finally:
++                if 'reader' in locals() and reader.poll() is None:
++                    reader.kill()
++                    reader.wait()
++                os.close(slave)
++                os.close(master)
++        self.assertEqual(capabilities[24], '\x08')
++        for caps in (False, True):
++            if caps:
++                terminal.processScanCode(0x14)
++            for shift, release in ((0x12, 0x92), (0x59, 0xD9)):
++                for index, code in enumerate(bridge.ENHANCED_FUNCTION_KEYS):
++                    sink.values.clear()
++                    terminal.processScanCode(code)
++                    terminal.processScanCode(shift)
++                    terminal.processScanCode(code)
++                    terminal.processScanCode(release)
++                    terminal.processScanCode(0x22)
++                    self.assertEqual(sink.values,
++                        [capabilities[index], capabilities[index + 12], 'X' if caps else 'x'])
++                    self.assertEqual(bridge.scancodeDictionaries['ENHANCED_US'][code][1], '')
++
++    def test_ctrl_function_chord_consumes_make_only_ctrl(self):
++        class Sink:
++            def __init__(self): self.values = []
++            def stdin_read(self, value): self.values.append(value)
++        sink = Sink()
++        bridge.interceptors = [sink] * 7
++        terminal = bridge.VT52_to_5250(0, 'ENHANCED_US_PC', 10000, 'cp037', False, True)
++        terminal.processScanCode(0x11)
++        terminal.processScanCode(0x12)
++        terminal.processScanCode(0x07)
++        terminal.processScanCode(0x92)
++        terminal.processScanCode(0x22)
++        self.assertEqual(sink.values, ['x'])
++        self.assertFalse(terminal.isControlEnabled)
++
+     def test_make_only_ctrl_does_not_latch(self):
+         class Sink:
+             def __init__(self): self.values = []

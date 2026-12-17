@@ -1,0 +1,4 @@
+*.patch -text -whitespace
+*.md text eol=lf
+LICENSE text eol=lf
+SHA256SUMS text eol=lf

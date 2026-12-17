@@ -1,0 +1,659 @@
+From c8dd27cc086bf4a471d2f75b1e3b4e027e9f0b93 Mon Sep 17 00:00:00 2001
+From: 13e7h4x <28906286+13e7h4x@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:05:26 -0500
+Subject: [PATCH 6/7] Manage twelve independent Bash screens with PAM gates and
+ global logout
+
+
+diff --git a/5250_terminal.py b/5250_terminal.py
+index 84ed6a6aea991bb17f02af43ab633e048a9d1977..99ade36705ff48110b37919b5f342e0b3ed95185 100644
+--- a/5250_terminal.py
++++ b/5250_terminal.py
+@@ -45,6 +45,38 @@ import json
+ 
+ from console_diagnostics import PrivacyDiagnostics
+ 
++
++class ConsoleGuard:
++    """One physical console per service. systemd owns the whole process tree."""
++    timeout = 0.20
++
++    def __init__(self):
++        self.last = None
++        self.misses = 0
++
++    def logout(self):
++        # A detach would leave the tmux server and its children alive.
++        # With KillMode=control-group, exiting tears down every console pane.
++        os._exit(75)
++
++    def check(self):
++        if self.last is not None and time.monotonic() - self.last >= self.timeout:
++            self.logout()
++
++    def heartbeat(self):
++        self.check()
++        self.last = time.monotonic()
++        self.misses = 0
++
++    def missed(self):
++        if self.last is not None:
++            self.misses += 1
++            if self.misses >= 3:
++                self.logout()
++
++
++console_guard = None
++
+ # Some important default parameters
+ 
+ # Configure the defaulf dictionary to use if nothing is specified in the
+@@ -1153,8 +1185,7 @@ for _index, _code in enumerate(ENHANCED_FUNCTION_KEYS):
+         _entry[1] = _entry[0][:-1] + ';2~'
+     scancodeDictionaries['ENHANCED_US_PC'][_code] = _entry
+ scancodeDictionaries['ENHANCED_US_PC']['FUNCTION_KEYS'] = ENHANCED_FUNCTION_KEYS
+-# Keypad Tab (right arrow to a bar, directly above +). Reuse the F15
+-# sequence so both hardware keys operate the same tmux toggle.
++# Keypad Tab has a private tmux sequence independent of the 12 screen keys.
+ scancodeDictionaries['ENHANCED_US_PC']['SELECTION_TOGGLE'] = 0x7C
+ scancodeDictionaries['ENHANCED_US_PC']['POINTER_SECONDARY'] = 0x58
+ 
+@@ -1292,6 +1323,8 @@ class Interceptor(object):
+         global inputQueue, outputCommandQueue, outputQueue
+ 
+     def restart(self):
++        if console_guard is not None and self.ttypid is not None:
++            console_guard.logout()
+         if self.ttypid is not None:
+             os.kill(self.ttypid, signal.SIGTERM)
+             debugLog.write("SHELL KILLED: " +
+@@ -1802,6 +1835,8 @@ class SerialPortControl:
+                     if not inputQueue[terminal.getStationAddress()].empty():
+                         lastmicrosresponse[terminal.getStationAddress()] = int(round(time.time_ns() / 1000))
+                         self.processResponse(terminal.getStationAddress())
++                    elif console_guard is not None:
++                        console_guard.missed()
+ 
+                     if terminal.pointerPending:
+                         terminal.pointerPending = False
+@@ -1881,6 +1916,14 @@ class SerialPortControl:
+             firstWord = inputQueue[terminal].get()
+             # the5250log.write(firstWord)
+             status = decodeStatusResponse(firstWord)
++            if console_guard is not None:
++                if status.getExceptionStatus() == 7 and console_guard.last is not None:
++                    console_guard.logout()
++                if (len(firstWord.strip()) == 2 and status.getStationAddress() == terminal
++                        and not status.getExceptionStatus() and not status.getLineParity()):
++                    console_guard.heartbeat()
++                else:
++                    console_guard.check()
+             debugLog.poll_shape(1 + inputQueue[terminal].qsize(),
+                                 status.getOutstandingStatus(),
+                                 status.getResponseLevel() != term[terminal].getResponseLevel(),
+@@ -3296,6 +3339,10 @@ class VT52_to_5250():
+                 self.modifierEvents[group] = self.modifierEvents.get(group, 0) + 1
+                 break
+         navigation = self.scancodeDictionary.get('NAVIGATION_KEYS', {})
++        if (console_guard is not None and scancode == 0x64 and
++                self.isControlEnabled and self.isAltEnabled):
++            console_guard.logout()
++            return
+         if scancode == self.scancodeDictionary.get('POINTER_SECONDARY'):
+             if self.selectionOwner is not None:
+                 # Queue behind any earlier clicks still awaiting tmux.
+@@ -3306,8 +3353,7 @@ class VT52_to_5250():
+             return
+         if scancode == self.scancodeDictionary.get('SELECTION_TOGGLE'):
+             self.isControlEnabled = self.isAltEnabled = self.isExtraEnabled = 0
+-            interceptors[self.destinationAddr].stdin_read(
+-                self.scancodeDictionary[ENHANCED_FUNCTION_KEYS[2]][1])
++            interceptors[self.destinationAddr].stdin_read('\x1b[526~')
+             return
+         if self.isControlEnabled and self.isShiftEnabled:
+             clipboard = self.scancodeDictionary.get('CLIPBOARD_KEYS', {})
+@@ -3338,8 +3384,8 @@ class VT52_to_5250():
+         # Caps Lock only affects character keys. Unsupported Ctrl/Alt chords
+         # produce no input, but still consume a make-only modifier.
+         if scancode in self.scancodeDictionary.get('FUNCTION_KEYS', ()):
+-            if self.isShiftEnabled and scancode in ENHANCED_FUNCTION_KEYS[:4]:
+-                # F13-F16 are reserved console actions. They also provide
++            if self.isShiftEnabled and scancode in ENHANCED_FUNCTION_KEYS:
++                # F13-F24 are reserved console actions. They also provide
+                 # recovery from a modifier release swallowed by a local mode.
+                 self.isControlEnabled = 0
+                 self.isAltEnabled = 0
+@@ -4319,6 +4365,10 @@ if __name__ == '__main__':
+     debugLog.write("CONSOLE STARTED\n")
+     # the5250log = open("5250.log","w", buffering=1)
+ 
++    if os.environ.get('CONSOLE_SESSION_GUARD') == '1':
++        if not args.daemon or len(args.terminals) != 1 or args.telnetSocket:
++            raise SystemExit('Guarded mode requires a single local daemon station')
++        console_guard = ConsoleGuard()
+     # Run serial port controller in its own thread
+     serialController = SerialPortControl()
+     _thread.start_new_thread(serialController.write, (None,))
+@@ -4340,7 +4390,11 @@ if __name__ == '__main__':
+         print("Enabling daemon mode\n")
+         try:
+             while True:
+-                time.sleep(1)
++                if console_guard is not None:
++                    console_guard.check()
++                    time.sleep(.02)
++                else:
++                    time.sleep(1)
+         except (SystemExit,KeyboardInterrupt):
+             pass
+     else:
+diff --git a/config/console.bashrc b/config/console.bashrc
+new file mode 100644
+index 0000000000000000000000000000000000000000..3ef312ac3d996db90bfc0a2b907f3b7351eb7e04
+--- /dev/null
++++ b/config/console.bashrc
+@@ -0,0 +1,7 @@
++export HISTFILE=/dev/null HISTSIZE=0 HISTFILESIZE=0
++export INPUTRC="$CONSOLE_ROOT/config/readline.inputrc"
++PS1='F'$((13 + $(tmux display-message -pt "$TMUX_PANE" '#{window_index}')))' \w \$ '
++export PATH="$HOME/.local/bin:$PATH"
++if [[ -r "$CONSOLE_ROOT/.local/shell.bashrc" ]]; then
++    source "$CONSOLE_ROOT/.local/shell.bashrc"
++fi
+diff --git a/config/console.env.example b/config/console.env.example
+new file mode 100644
+index 0000000000000000000000000000000000000000..15c09e5edb0f4d3ffdee50f9ea8806825433c3bf
+--- /dev/null
++++ b/config/console.env.example
+@@ -0,0 +1,4 @@
++# Copy to .local/console.env; keep machine-specific values out of Git.
++TTY_DEVICE=/dev/ttyACM0
++TERMINAL_DEF=0:ENHANCED_US_PC:5000us:cp037
++# CONSOLE_PYTHON=/path/to/venv/bin/python
+diff --git a/config/secure-console.conf b/config/secure-console.conf
+new file mode 100644
+index 0000000000000000000000000000000000000000..316156757bcdfdd6f83a4224156251834704216b
+--- /dev/null
++++ b/config/secure-console.conf
+@@ -0,0 +1,9 @@
++[Service]
++RuntimeDirectory=project-5250
++RuntimeDirectoryMode=0700
++RuntimeDirectoryPreserve=no
++KillMode=control-group
++KillSignal=SIGKILL
++Restart=always
++RestartSec=500ms
++LimitCORE=0
+diff --git a/docs/CLIPBOARD.md b/docs/CLIPBOARD.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..04d483a0263cc5310daf48d38fd999f58c305eef
+--- /dev/null
++++ b/docs/CLIPBOARD.md
+@@ -0,0 +1,32 @@
++# Screens and shared clipboard
++
++F13 through F24 select twelve independent Bash screens. Each screen
++asks for the Pi account password on first use. F13 is selected at startup.
++F1 through F12 are application keys.
++
++| Key | Action |
++|---|---|
++| Keypad Tab (→\|) | Toggle on to select, off to copy. The OIA ^ means on |
++| Left click in selection | Start, extend, then clear on the third click |
++| Right click | Copy while selecting, paste otherwise |
++| Arrows, then Space | Move by character, then select the current word |
++| Left / Right during selection | Move the active end by a whole word |
++| Up / Down during selection | Move to the first word on the previous or next line |
++| Ctrl+Shift+C | Copy without leaving selection |
++| Ctrl+Shift+V | Leave selection and paste |
++| Shift+Insert | Paste the primary buffer |
++| Enter in selection | Copy and return to the application |
++| Escape in selection | Cancel without copying |
++| Ctrl+Alt+Delete | End all twelve sessions and discard both buffers |
++
++Toggle off before switching screens to copy. Switching directly during
++selection cancels it. See [physical selection](MOUSE.md) for field limits.
++Clipboard and primary buffers are shared by authenticated screens in the
++same private tmux server. Sign-in screens have no clipboard shortcuts.
++Bracketed paste preserves line feeds when the application supports it.
++Review commands before running them.
++
++Clipboard contents live in memory. The bridge does not synchronize them
++with the Windows desktop. Logging out an individual shell leaves the
++other screens and their shared clipboard running. For a full reset, use
++Ctrl+Alt+Delete. See [console security and startup](SETUP.md).
+diff --git a/docs/DISPLAY-MODES.md b/docs/DISPLAY-MODES.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..047a2945ec8da648c02306004a56fbbf4adce2f1
+--- /dev/null
++++ b/docs/DISPLAY-MODES.md
+@@ -0,0 +1,66 @@
++# Display formats and terminal model limits
++
++Research checked December 16, 2026. The user confirmed that the project
++terminal is an IBM 3486. No display mode or converter firmware was changed.
++
++## Findings
++
++IBM documents 24 rows by 80 columns for the 3486. The 132-column capability
++belongs to other members of the family, including the 3487 and appropriately
++equipped 3488/3489 configurations. Family-wide mode lists are not a guarantee
++that each model supports every listed mode.
++
++The primary [IBM Marketing Reference Guide, G326-0265-10](https://bitsavers.trailing-edge.com/pdf/ibm/3486/G326-0265-10_IBM_InfoWindow_II_3486:3488:3489_Marketing_Reference_Guide_Jul1998.pdf)
++states on printed page 1 that the 3486 screen format is 24 by 80. The
++model-specific comparison on printed page 12 marks only Mode 2 as supported
++for 3486-BG; Modes 3, 4, 5, and Twin Screen are marked unsupported. By
++contrast, the 3488/3489 columns list additional modes, subject to monitor
++requirements. Printed page 17 explains monitor support for those modular
++models.
++
++IBM's [DSPSIZ display-size table](https://www.ibm.com/docs/en/i/7.4.0?topic=80-dspsiz-display-size-keyword-display-files)
++lists the 3486 under 24 by 80 and the 3487 under both 24 by 80 and 27 by 132.
++This is a host presentation-size table, not a complete list of local physical
++split-screen formats.
++
++| Family mode | Rows | Columns | Applicability |
++|---|---:|---:|---|
++| Mode 2 | 24 | 80 | Documented 3486 format |
++| Mode 3 | 32 | 80 | Other model/monitor configurations; not wider |
++| Mode 4 | 43 | 80 | Other model/monitor configurations; not wider |
++| Mode 5 | 27 | 132 | Wide-capable models; not documented for 3486 |
++| Mode 6, Twin Screen | 49 | 80 | Supported configurations showing two sessions; not wider |
++
++## Conflicting secondary descriptions
++
++An [Argecy listing headed IBM 3486](https://www.argecy.com/ibm-3486-terminal)
++mentions additional 80-column physical formats, but its technical section
++also incorporates 3487 monitor specifications, including a 132-column row.
++That row explicitly describes 15-inch 3487 HAx/HGx monitors. It should not
++be used to establish 132-column support on a 14-inch 3486. The disagreement
++over additional physical row formats needs model-specific setup/manual
++confirmation; it does not establish a wider 3486 host presentation space.
++
++## Current software limits
++
++The bridge currently has an independent 24-by-80 limit:
++
++- `Interceptor._set_pty_size()` advertises 24 rows and 80 columns.
++- `getEncodedPosition()` calculates addresses as row times 80 plus column.
++- Wrapping, scrolling, clearing, cursor limits, and screen capacity use
++  constants such as 80, 79, 24, 23, and 1920 throughout the renderer.
++- The Enhanced terminfo profile inherits VT52 display geometry, and tmux
++  sees the current 80-by-24 outer terminal.
++
++If the exact terminal proves to be a wide-capable model, enabling it requires
++both a verified terminal mode-selection command and coordinated geometry
++changes in the bridge, PTY, terminfo, and application sizing. Changing only
++`TERM`, `stty cols`, or tmux dimensions cannot enable physical columns that
++the renderer and terminal mode do not support.
++
++The Teensy source transports Twinax frames and has no screen-width, row-count,
++or 1,920-character screen-buffer setting. Its frame-array limit is a transport
++capacity, not display geometry. A converter firmware change therefore does
++not enable a documented 132-column mode on the confirmed 3486. Retain its
++working 80-column configuration. Any future wide-display work should target
++a verified wide-capable terminal and the Pi renderer/initialization layer.
+diff --git a/docs/SETUP.md b/docs/SETUP.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..d87547b7183b8f24e6cbbdad72fbffd4c70826ab
+--- /dev/null
++++ b/docs/SETUP.md
+@@ -0,0 +1,63 @@
++# Managed 3486 console
++
++## Using the console
++
++F13 through F24 select twelve Bash screens. Startup selects F13. Each screen
++requires the service account password independently. Type `exit` to sign out
++of one shell. F1 through F12 remain available to applications.
++
++Ctrl+Alt+Delete ends all console screens immediately, discards both shared
++clipboard buffers and starts a fresh set of prompts. Save work first.
++Losing the terminal link or receiving a power-on reset after connection
++also triggers a reset. A brief outage can therefore lose unsaved work.
++The guard watches addressed poll replies, not the CRT brightness or local
++screen blanking. A physical keyswitch that continues replying normally
++cannot be relied on for logout. Use Ctrl+Alt+Delete before leaving.
++
++All screens use the same Unix identity. The prompts protect access from
++the terminal. Signed-in shells share access to that account's files, tmux
++server, clipboard and account credentials. Global logout affects the
++console service group. Separate SSH sessions remain connected.
++
++## Installation
++
++1. On Linux install Bash, Python 3 with venv, tmux, pamtester and the ncurses
++   tools providing `tic`. Create `.venv` in the checkout and install
++   `requirements-console.txt` there. Give the unprivileged service account
++   access to the converter, typically via the dialout group. Check that
++   the local PAM login policy allows this account to authenticate.
++2. Copy `config/console.env.example` to the ignored `.local/console.env`.
++   The managed launcher requires ENHANCED_US_PC and defaults to station 0,
++   cp037 and 5 ms polling. See [performance tuning](PERFORMANCE.md).
++3. Create a systemd system service named `project-5250.service`. Set
++   `User=` to the service account, `WorkingDirectory=` to the absolute
++   checkout path and `ExecStart=` to the absolute path to `scripts/run-console`.
++   Set `UMask=0077`, `StandardOutput=null` and `StandardError=null` in
++   the Service section. Set `StartLimitIntervalSec=0` in Unit and
++   `WantedBy=multi-user.target` in Install.
++4. Install [the required service drop-in](../config/secure-console.conf)
++   as `/etc/systemd/system/project-5250.service.d/secure-console.conf`.
++   This gives tmux a private runtime directory and ties application
++   lifetimes to the bridge. Stop any previous bridge and retire old
++   detached console sessions before enabling the new service.
++5. Run `systemctl daemon-reload` and `systemctl enable --now project-5250.service`
++   as an administrator. Check two independent prompts and global logout
++   before leaving the terminal unattended. Only one bridge may use the
++   converter and the local control socket.
++
++## Diagnostics and development
++
++The System Available OIA block shows addressed traffic. Check aggregate
++`diagnostics` on the private `/tmp/5250_cmd_sock` for reply progress.
++A running service alone does not establish terminal connectivity.
++For maintenance as the service user, use
++`TMUX_TMPDIR=/run/project-5250 tmux list-windows -t console`.
++Avoid capturing panes, passwords or raw input. See [privacy](PRIVACY.md).
++
++Run these checks in the Linux checkout with the virtual environment active.
++
++```sh
++git config core.hooksPath .githooks
++python3 -m unittest discover -s tests
++python3 scripts/check-public-diff.py
++```
+diff --git a/etc/twinax_login_enhanced b/etc/twinax_login_enhanced
+new file mode 100755
+index 0000000000000000000000000000000000000000..dc53fec0a52634e51d713b548cf3324b20b36d59
+--- /dev/null
++++ b/etc/twinax_login_enhanced
+@@ -0,0 +1,9 @@
++#!/bin/bash
++set -e
++ETC_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
++. "$ETC_DIR/twinax_login_common"
++export TERMINFO="$ETC_DIR/terminfo"
++export TERM=5250enhanced
++# This keyboard sends Ctrl-H for Backspace.
++stty erase '^H'
++exec "$ETC_DIR/../scripts/run-tmux"
+diff --git a/scripts/login-screen b/scripts/login-screen
+new file mode 100755
+index 0000000000000000000000000000000000000000..c7189a3213870d953675a48dc9f1b218c712252e
+--- /dev/null
++++ b/scripts/login-screen
+@@ -0,0 +1,25 @@
++#!/bin/bash
++# An unprivileged PAM conversation for one console pane. PAM reads the
++# line from the tty with echo disabled. No password passes through argv.
++set -euo pipefail
++umask 077
++export TERM=tmux-256color
++[[ $EUID -ne 0 && -t 0 && -t 1 ]] || exit 1
++tmux set-option -pt "$TMUX_PANE" @console_ready 0
++tmux set-option -pt "$TMUX_PANE" @console_compact 0
++tmux clear-history -t "$TMUX_PANE"
++screen=$(tmux display-message -pt "$TMUX_PANE" '#{window_index}')
++account=$(id -un)
++while :; do
++    stty sane -echo -echonl -isig erase '^H'
++    printf '\033[2J\033[HProject 5250    F%d    Sign in to Bash\r\n\r\n' "$((13+screen))"
++    if /usr/bin/pamtester -I "tty=$(tty)" login "$account" 'authenticate(PAM_DISALLOW_NULL_AUTHTOK)' acct_mgmt; then
++        break
++    fi
++    printf '\r\nSign-in failed.\r\n'
++    sleep 2
++done
++stty sane echo isig erase '^H'
++printf '\033[2J\033[H'
++tmux set-option -pt "$TMUX_PANE" @console_ready 1
++exec /bin/bash --noprofile --rcfile "$CONSOLE_ROOT/config/console.bashrc" -i
+diff --git a/scripts/run-console b/scripts/run-console
+new file mode 100755
+index 0000000000000000000000000000000000000000..3c5aa4e4dc58e0eba956d61f7be03ee1458c7b4f
+--- /dev/null
++++ b/scripts/run-console
+@@ -0,0 +1,34 @@
++#!/bin/bash
++set -euo pipefail
++umask 077
++project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
++cd "$project_dir"
++if [[ -f .local/console.env ]]; then
++    source .local/console.env
++fi
++export INPUTRC="$project_dir/config/readline.inputrc"
++export HISTFILE=/dev/null HISTSIZE=0 HISTFILESIZE=0
++export LOGNAME="$(id -un)"
++console_python=${CONSOLE_PYTHON:-"$project_dir/.venv/bin/python"}
++console_device=${TTY_DEVICE:-/dev/ttyACM0}
++console_terminal=${TERMINAL_DEF:-0:ENHANCED_US_PC:5000us:cp037}
++if [[ ! -x "$console_python" ]]; then
++    printf 'Console Python environment is unavailable.\n' >&2
++    exit 1
++fi
++# Session output and Python tracebacks can contain private paths/content.
++# Operational diagnostics are available as counters over the local socket.
++login_args=()
++if [[ "$console_terminal" == *:ENHANCED_US_PC:* ]]; then
++    : "${RUNTIME_DIRECTORY:?Install the secure console service drop-in}"
++    [[ -x /usr/bin/pamtester && -x scripts/login-screen && $EUID -ne 0 ]] || exit 1
++    export CONSOLE_SESSION_GUARD=1
++    mkdir -p etc/terminfo
++    tic -o etc/terminfo 5250enhanced.terminfo
++    login_args=(-l "$project_dir/etc/twinax_login_enhanced")
++else
++    printf 'The managed console requires the Enhanced PC login profile.\n' >&2
++    exit 1
++fi
++exec "$console_python" -u 5250_terminal.py -d -u \
++    "${login_args[@]}" -t "$console_device" "$console_terminal" > /dev/null 2>&1
+diff --git a/scripts/run-tmux b/scripts/run-tmux
+new file mode 100755
+index 0000000000000000000000000000000000000000..13850ef74517a1c88f1e82d4bf08f302a59251be
+--- /dev/null
++++ b/scripts/run-tmux
+@@ -0,0 +1,19 @@
++#!/bin/bash
++set -euo pipefail
++umask 077
++export CONSOLE_ROOT
++CONSOLE_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
++export HISTFILE=/dev/null HISTSIZE=0 HISTFILESIZE=0
++export TMUX_TMPDIR="${RUNTIME_DIRECTORY:?Private systemd runtime directory required}"
++unset TMUX TMUX_PANE
++# Never attach to an existing server. Every bridge lifetime gets fresh panes.
++tmux -f /dev/null new-session -d -s console -x80 -y24 -n F13 'exec "$CONSOLE_ROOT/scripts/login-screen"'
++tmux source-file "$CONSOLE_ROOT/config/tmux.conf"
++tmux set-option -t console:0 @selection_helper "$CONSOLE_ROOT/selection.py"
++tmux set-option -gw remain-on-exit on
++tmux set-hook -g pane-died 'respawn-pane'
++for ((index=1; index<12; ++index)); do
++    tmux new-window -d -t "console:$index" -n "F$((13+index))" 'exec "$CONSOLE_ROOT/scripts/login-screen"'
++done
++tmux select-window -t console:0
++exec tmux attach-session -t console
+diff --git a/tests/test_console_fixes.py b/tests/test_console_fixes.py
+index 7433616d9383f8fffbc9dd2e3378caebf4edf12d..002866f4a9363df068e51585e543209aec3390f4 100644
+--- a/tests/test_console_fixes.py
++++ b/tests/test_console_fixes.py
+@@ -212,10 +212,10 @@ class ConsoleFixes(unittest.TestCase):
+         terminal = bridge.VT52_to_5250(0, 'ENHANCED_US_PC', 10000, 'cp037', False, True)
+         terminal.processScanCode(0x11)
+         terminal.processScanCode(0x12)
+-        terminal.processScanCode(0x27)  # F17 is outside reserved console actions.
++        terminal.processScanCode(0x27)  # F17 now always selects a screen.
+         terminal.processScanCode(0x92)
+         terminal.processScanCode(0x22)
+-        self.assertEqual(sink.values, ['x'])
++        self.assertEqual(sink.values, ['\x1b[15;2~', 'x'])
+         self.assertFalse(terminal.isControlEnabled)
+ 
+     def test_make_only_ctrl_does_not_latch(self):
+diff --git a/tests/test_shortcuts.py b/tests/test_shortcuts.py
+index 1c10150a3b496bf8086a6c93255d94843f80d3c7..f99c6885d646b35bf803217c6f7bc1b013c91769 100644
+--- a/tests/test_shortcuts.py
++++ b/tests/test_shortcuts.py
+@@ -21,10 +21,10 @@ def translated(*codes):
+ 
+ 
+ class Shortcuts(unittest.TestCase):
+-    def test_keypad_tab_matches_f15_and_keeps_plus_minus_separate(self):
++    def test_keypad_tab_is_independent_of_f15_and_plus(self):
+         self.assertEqual(translated(0x58), b'\x1b[525~')
+-        self.assertEqual(translated(0x7C), translated(0x12, 0x17, 0x92))
+-        self.assertEqual(translated(0x7C, 0x7B), b'\x1b[1;2R+')
++        self.assertNotEqual(translated(0x7C), translated(0x12, 0x17, 0x92))
++        self.assertEqual(translated(0x7C, 0x7B), b'\x1b[526~+')
+ 
+     def test_clipboard_ctrl_shift_chords_and_no_modifier_leak(self):
+         for shift, release in ((0x12, 0x92), (0x59, 0xD9)):
+diff --git a/tests/test_tmux_console.py b/tests/test_tmux_console.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e7e2a975fd4c39e8f123c5ee8d50eb5f1073ec74
+--- /dev/null
++++ b/tests/test_tmux_console.py
+@@ -0,0 +1,141 @@
++"""Isolated tmux server with synthetic sign-in and application executables."""
++import fcntl
++import os
++from pathlib import Path
++import pty
++import select
++import shutil
++import struct
++import subprocess
++import tempfile
++import termios
++import threading
++import time
++import unittest
++
++from test_console_fixes import bridge, ROOT
++from unittest.mock import patch
++
++
++class ProtectedConsole(unittest.TestCase):
++    def test_guard_loss_stall_and_manual_logout(self):
++        guard = bridge.ConsoleGuard()
++        with patch.object(guard, 'logout') as logout, patch.object(bridge.time, 'monotonic', return_value=5) as now:
++            for _ in range(10):
++                guard.missed()
++            guard.heartbeat()
++            guard.missed()
++            guard.missed()
++            guard.heartbeat()
++            logout.assert_not_called()
++            for _ in range(3):
++                guard.missed()
++            logout.assert_called_once()
++            logout.reset_mock()
++            now.return_value = 5.21
++            guard.check()
++            logout.assert_called_once()
++            logout.reset_mock()
++            with patch.object(bridge, 'console_guard', guard):
++                terminal = bridge.VT52_to_5250(0, 'ENHANCED_US_PC', 5000, 'cp037', False, True)
++                for code in (0x11, 0x19):
++                    terminal.processScanCode(code)
++                logout.assert_not_called()
++                terminal.processScanCode(0x64)
++            logout.assert_called_once()
++            logout.reset_mock()
++            with patch.object(bridge, 'console_guard', guard):
++                terminal = bridge.VT52_to_5250(0, 'ENHANCED_US_PC', 5000, 'cp037', False, True)
++                for code in (0x39, 0x11, 0x64):
++                    terminal.processScanCode(code)
++            logout.assert_called_once()
++
++    @unittest.skipIf(os.getuid() == 0, 'The sign-in launcher rejects root')
++    def test_twelve_screens_and_manual_application(self):
++        with tempfile.TemporaryDirectory() as directory:
++            base = Path(directory)
++            scripts = base / 'scripts'
++            scripts.mkdir()
++            shutil.copytree(ROOT / 'config', base / 'config')
++            shutil.copy2(ROOT / 'scripts/run-tmux', scripts)
++            gate = scripts / 'login-screen'
++            gate.write_text((ROOT / 'scripts/login-screen').read_text().replace(
++                '/usr/bin/pamtester', '"$CONSOLE_ROOT/scripts/test-auth"'))
++            fake = scripts / 'test-auth'
++            fake.write_text('#!/bin/bash\nprintf "Sign-in test: "\nread -rs answer && [[ "$answer" == ACCEPT ]]\n')
++            runner = scripts / 'test-app'
++            runner.write_text('#!/bin/bash\necho "$TMUX_PANE" >> "$CONSOLE_ROOT/launches"\n')
++            for item in (fake, runner, gate):
++                item.chmod(0o700)
++            info = str(base/'terminfo')
++            subprocess.run(['tic', '-o', info, str(ROOT/'5250enhanced.terminfo')], check=True)
++            env = {**os.environ, 'RUNTIME_DIRECTORY': directory, 'TMUX_TMPDIR': directory,
++                   'TERMINFO': info, 'TERM':'5250enhanced', 'HOME':directory}
++            env.pop('TMUX', None)
++            env.pop('TMUX_PANE', None)
++            def tmux(*args):
++                return subprocess.check_output(['tmux', *args], env=env, stderr=subprocess.DEVNULL).decode().strip()
++            def wait_for(pred):
++                until = time.monotonic()+5
++                while time.monotonic()<until:
++                    try:
++                        if pred():
++                            return
++                    except subprocess.CalledProcessError:
++                        pass
++                    time.sleep(.04)
++                self.fail('Timed out waiting for isolated console')
++            def state(fmt):
++                return tmux('display', '-pt', 'console:', fmt)
++            master, slave = pty.openpty()
++            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH',24,80,0,0))
++            client = subprocess.Popen([scripts/'run-tmux'], env=env, stdin=slave, stdout=slave, stderr=slave)
++            stop = threading.Event()
++            def drain():
++                while not stop.is_set():
++                    if select.select([master],[],[],.1)[0]:
++                        os.read(master,65536)
++            reader = threading.Thread(target=drain, daemon=True)
++            reader.start()
++            try:
++                wait_for(lambda: state('#{session_attached}') == '1')
++                self.assertEqual(state('#{session_windows}'), '12')
++                self.assertEqual(state('#{window_index}'), '0')
++                self.assertEqual(tmux('show','-gv','prefix'), 'None')
++                self.assertFalse((base/'launches').exists())
++                tmux('set-buffer','-b','5250-clipboard','ACCEPT')
++                def choose(i):
++                    os.write(master,bridge.scancodeDictionaries['ENHANCED_US_PC'][bridge.ENHANCED_FUNCTION_KEYS[i]][1].encode())
++                    wait_for(lambda: state('#{window_index}')==str(i))
++                for i in range(12):
++                    choose(i)
++                    wait_for(lambda: 'Sign-in test' in tmux('capture-pane','-p'))
++                    self.assertEqual(state('#{@console_ready}'), '0')
++                os.write(master,b'\x1b[526~\x1b[525~\r')
++                time.sleep(.25)
++                self.assertEqual(state('#{pane_in_mode} #{@console_ready}'), '0 0')
++                choose(1)
++                os.write(master,b'ACCEPT\r')
++                wait_for(lambda: state('#{@console_ready}')=='1')
++                self.assertFalse((base/'launches').exists())
++                choose(0)
++                self.assertEqual(state('#{@console_ready}'), '0')
++                os.write(master,b'ACCEPT\r')
++                wait_for(lambda: state('#{@console_ready}')=='1')
++                for i in [0,1]:
++                    choose(i)
++                    os.write(master,b'$CONSOLE_ROOT/scripts/test-app\r')
++                    wait_for(lambda: (base/'launches').exists() and
++                             state('#{pane_id}') in (base/'launches').read_text().splitlines())
++                os.write(master,b'exit\r')
++                wait_for(lambda: state('#{@console_ready}')=='0' and 'Sign-in test' in tmux('capture-pane','-p'))
++                choose(0)
++                self.assertEqual(state('#{@console_ready}'), '1')
++                self.assertEqual(state('#{session_windows}'), '12')
++            finally:
++                stop.set()
++                reader.join(timeout=1)
++                subprocess.run(['tmux','kill-server'], env=env, stderr=subprocess.DEVNULL)
++                client.wait(timeout=4)
++                os.close(master)
++                os.close(slave)

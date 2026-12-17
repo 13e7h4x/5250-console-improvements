@@ -1,0 +1,59 @@
+From 2b16c9e4a8a2342efa0da66b499002c1499638e4 Mon Sep 17 00:00:00 2001
+From: 13e7h4x <28906286+13e7h4x@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:05:29 -0500
+Subject: [PATCH 7/7] Document console installation, verification and upstream
+ attribution
+
+
+diff --git a/README.md b/README.md
+index e07c845b21e7371e128ac77a9c950df0d17f04ef..ad1e1999e6f53cd4cd874a50354b9b20144d9716 100644
+--- a/README.md
++++ b/README.md
+@@ -1,4 +1,29 @@
+ # 5250_usb_converter
++
++## Enhanced console for the IBM 3486
++
++This branch builds on [Inmbolmie’s 5250 USB converter](https://github.com/inmbolmie/5250_usb_converter).
++The original firmware and hardware files remain unchanged. Updates to the
++Linux bridge and console environment were tested on a Raspberry Pi 5 with
++a US Enhanced keyboard, PS/2 mouse and an 80 by 24 display.
++
++- [Display updates](docs/PERFORMANCE.md) averaged about 0.81 seconds for
++  1,600 characters at 5 ms polling, compared with 1.61 seconds at 10 ms.
++  This measures queue drain and terminal busy state. CRT scan rate is unchanged.
++- [Keyboard](docs/NAVIGATION-KEYS.md) covers Ctrl/Caps, Ctrl+C, Vim, Home,
++  ErInp/End, arrows, Backspace and Delete.
++- [Screens and clipboard](docs/CLIPBOARD.md) use F13 through F24 for twelve
++  Bash screens and the keypad Tab key to toggle word selection.
++- [PS/2 mouse](docs/MOUSE.md) uses two left clicks for the selection range
++  and right click for copy or paste. The 3486 supplies the pointer coordinates.
++
++Start with [setup](docs/SETUP.md) and [privacy](docs/PRIVACY.md).
++Ctrl+Alt+Delete and terminal link loss end all managed sessions.
++Save work before disconnecting. Original license files and per-file notices
++are retained. This independent branch includes modifications dated December 2026.
++
++## Original project
++
+ Converter to plug an IBM 5251 terminal or in general a 5250 compatible terminal to a Linux PC via USB emulating a VT52 terminal
+ 
+ 
+diff --git a/docs/PRIVACY.md b/docs/PRIVACY.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..5af984cba88d756fbfa80d223d49bfae439869f0
+--- /dev/null
++++ b/docs/PRIVACY.md
+@@ -0,0 +1,12 @@
++# Privacy and attribution
++
++Only synthetic test inputs belong in the repository. Keep local configuration,
++credentials, serial captures, shell history, terminal scrollback and real
++network or device identifiers outside version control. The staged-data
++check flags common patterns without printing matches. Review the full diff,
++including metadata, before sharing it. Enable the hook in a fresh clone
++with `git config core.hooksPath .githooks`.
++
++Git author names and emails become public on publication. Use a public
++handle and the noreply address listed by the hosting account. PAM, SSH
++and other operating-system auditing are independent of these tools.

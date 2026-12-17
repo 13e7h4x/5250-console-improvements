@@ -1,0 +1,422 @@
+From 57219ca103632cea7e071629ba4c6a225cebaa4b Mon Sep 17 00:00:00 2001
+From: 13e7h4x <28906286+13e7h4x@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:05:18 -0500
+Subject: [PATCH 1/7] Fix Ctrl and Caps mapping, bracketed paste handling and
+ diagnostic privacy
+
+
+diff --git a/.gitattributes b/.gitattributes
+new file mode 100644
+index 0000000000000000000000000000000000000000..9cb1c7ce47b24912f4a4f72061454be6f95a20c4
+--- /dev/null
++++ b/.gitattributes
+@@ -0,0 +1,19 @@
++*.py text eol=lf
++*.sh text eol=lf
++*.md text eol=lf
++*.example text eol=lf
++.githooks/* text eol=lf
++.gitignore text eol=lf
++scripts/run-console text eol=lf
++requirements-console.txt text eol=lf
++.gitattributes text eol=lf
++*.inputrc text eol=lf
++*.vim text eol=lf
++*.terminfo text eol=lf
++etc/twinax_login_enhanced text eol=lf
++config/tmux.conf text eol=lf
++config/*.toml text eol=lf
++scripts/run-tmux text eol=lf
++scripts/login-screen text eol=lf
++config/*.bashrc text eol=lf
++config/*.conf text eol=lf
+diff --git a/.githooks/pre-commit b/.githooks/pre-commit
+new file mode 100755
+index 0000000000000000000000000000000000000000..6ed1ced59ae61e459276346787e37199da071e36
+--- /dev/null
++++ b/.githooks/pre-commit
+@@ -0,0 +1,4 @@
++#!/bin/sh
++set -eu
++console_python=$(git config --get console.python || true)
++exec "${console_python:-python3}" scripts/check-public-diff.py
+diff --git a/.gitignore b/.gitignore
+index c1726ea931491fb11769965d751d37166cfedf47..ed3b02216e13003518408c72f547cd5c0b68d3bf 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -1 +1,34 @@
+ etc/terminfo/
++
++# Local runtime, access information, and captures must never enter Git.
++.venv/
++__pycache__/
++*.py[cod]
++.local/
++.private/
++.codex/
++.cache/
++.history
++*.history
++auth.json
++.env
++.env.*
++!.env.example
++logs/
++captures/
++*.log
++*.pcap
++*.pcapng
++*.pem
++*.key
++*.ppk
++id_rsa*
++id_ed25519*
++PI-PROJECT.md
++deployment/
++bin/
++*.before-*
++*.bak
++
++PI-ACCESS.md
++*.bundle
+diff --git a/5250_terminal.py b/5250_terminal.py
+index 30d769a83e2a0f5e5a29d0cf822aad182ae5afa9..c2c5f83cf0599f23a4f248773c6b6f03fb0fe8f6 100644
+--- a/5250_terminal.py
++++ b/5250_terminal.py
+@@ -40,6 +40,9 @@ import queue
+ import string
+ import random
+ import cmd
++import json
++
++from console_diagnostics import PrivacyDiagnostics
+ 
+ # Some important default parameters
+ 
+@@ -1127,6 +1130,17 @@ scancodeDictionaries = {
+ 
+ }
+ 
++# The physical Ctrl/Reset key on some Enhanced terminal keyboards sends a
++# make event without a break event. Use the existing one-shot Ctrl handling
++# rather than waiting for a release code that never arrives. Preserve the
++# original ENHANCED_US preset for existing users.
++scancodeDictionaries['ENHANCED_US_PC'] = dict(scancodeDictionaries['ENHANCED_US'])
++scancodeDictionaries['ENHANCED_US_PC'].update({
++    'CTRL_PRESS': [0x11],
++    'CTRL_RELEASE': [],
++    'CAPS_LOCK': [0x14],
++})
++
+ # Add a scancode mapping variant which requires use of the custom
+ # terminfo file.
+ #
+@@ -1489,13 +1503,12 @@ def bps_to_termios_sym(bps):
+ 
+ # Routine to initialize USB-serial port
+ def openSerial(port, speed):
+-    print("Connecting to 5250 converter USB Device at " + port)
++    print("Connecting to 5250 converter USB device")
+     fd = None
+     try:
+         fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NDELAY)
+     except FileNotFoundError:
+-        print("The 5250 converter USB Device was not found at " + port +
+-              ". Run the application with -t DEVICE to use a different one")
++        print("The converter was not found. Use -t DEVICE to select it.")
+         os.kill(os.getpid(), signal.SIGKILL)
+         sys.exit()
+ 
+@@ -1612,8 +1625,7 @@ class SerialPortControl:
+                     ans = ans.replace('\r', '').replace('\n', '')
+ 
+                 if "EOTX" in ans:
+-                    if debugConnection:
+-                        debugLog.write("[EOTX]" + "\n")
++                    debugLog.write("[EOTX]\n")
+                     return True
+ 
+                 debugLog.write("ERROR, NOT EOTX RECEIVED" + "\n")
+@@ -1773,9 +1785,9 @@ class SerialPortControl:
+             # the5250log.write(firstWord)
+             status = decodeStatusResponse(firstWord)
+ 
++            debugLog.write("RECEIVED STATUS WORD:\n")
+             if debugConnection:
+                 id = self.randomString()
+-                debugLog.write(id + " RECEIVED STATUS WORD: " + firstWord)
+                 debugLog.write(id + "   stationAddress: " +
+                                str(status.getStationAddress()) + "\n")
+                 debugLog.write(id + "   busy: " + str(status.getBusy()) + "\n")
+@@ -2349,6 +2361,11 @@ class MyPrompt(cmd.Cmd):
+         debugConnection = False;
+         return
+ 
++    def do_diagnostics(self, inp):
++        """Show aggregate event counts without terminal content or identifiers."""
++        self.stdout.write(json.dumps(debugLog.snapshot(), sort_keys=True) + "\n")
++        self.stdout.flush()
++
+     def do_python(self, _):
+         """Enter a Python interpreter (read-eval-print loop).
+ 
+@@ -3866,6 +3883,9 @@ def parseArgs():
+ 
+     args = parser.parse_args()
+ 
++    if args.debugIO:
++        parser.error("Raw input/output capture is disabled for privacy")
++
+     if not os.access(args.login, os.X_OK):
+         parser.error(f"The login/shell {args.login} does not exist or is not "
+                      f"executable")
+@@ -3907,7 +3927,7 @@ if __name__ == '__main__':
+         print("Disabling keyboard clicker\n")
+         clickerEnabled = False
+ 
+-    print(f"Using tty device at: {args.ttyfile}\n")
++    print("Using the configured converter device\n")
+     ttyfile = args.ttyfile
+ 
+     login_command = args.login
+@@ -3940,17 +3960,10 @@ if __name__ == '__main__':
+     readLog = None
+     debugLog = None
+ 
+-    if args.daemon:
+-        debugLog = open("/tmp/debug.log", "w", buffering=1)
+-    else:
+-       debugLog = open("debug.log", "w", buffering=1)
+-       if debugIO:
+-           writeLog = open("write.log", "wb", buffering=0)
+-           readLog = open("read.log", "wb", buffering=0)
+-
+-
+-
+-    debugLog.write("COMMAND LINE: " + ' '.join(sys.argv) + "\n")
++    # Count known operational events in memory. Never persist commands,
++    # shell output, scan codes, device paths, or command-line arguments.
++    debugLog = PrivacyDiagnostics()
++    debugLog.write("CONSOLE STARTED\n")
+     # the5250log = open("5250.log","w", buffering=1)
+ 
+     # Run serial port controller in its own thread
+diff --git a/config/readline.inputrc b/config/readline.inputrc
+new file mode 100644
+index 0000000000000000000000000000000000000000..903c307acd636b299182d9c6ed0770a8a7d00cf7
+--- /dev/null
++++ b/config/readline.inputrc
+@@ -0,0 +1,3 @@
++# The current VT52 renderer does not implement bracketed paste.
++$include /etc/inputrc
++set enable-bracketed-paste off
+diff --git a/console_diagnostics.py b/console_diagnostics.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..04c0d955be0b21e29bce290c343a08a41031813b
+--- /dev/null
++++ b/console_diagnostics.py
+@@ -0,0 +1,48 @@
++"""Operational counters only: no files, raw payloads, identities, or timestamps."""
++
++from collections import Counter
++from threading import Lock
++
++
++class PrivacyDiagnostics:
++    # Only fixed labels are retained; caller-supplied suffixes are discarded.
++    _EVENTS = (
++        ('CONSOLE STARTED', 'console_started'),
++        ('STARTING SHELL FOR DETECTED TERMINAL:', 'shell_started'),
++        ('SHELL KILLED:', 'shell_stopped'),
++        ('TERMINAL DISCONNECTED:', 'terminal_disconnected'),
++        ('TERMINAL RESET', 'terminal_reset'),
++        ('SENT AN EXCEPTION CODE:', 'terminal_exception'),
++        ('ERROR, INCOMPLETE LINE:', 'incomplete_frame'),
++        ('ERROR, NOT EOTX RECEIVED', 'missing_completion'),
++        ('ERROR, PROCESSING TOO SLOW', 'firmware_timing_warning'),
++        ('SYNC ERROR', 'firmware_sync_error'),
++        ('PARITY ERROR', 'firmware_parity_error'),
++        ('MAX FRAMES ERROR', 'firmware_frame_limit'),
++        ('UNKNOWN ESCAPE CODE:', 'unsupported_escape'),
++        ('[EOTX]', 'converter_completion'),
++        ('RECEIVED STATUS WORD:', 'terminal_status'),
++        ('RECEIVED SCANCODE:', 'key_event'),
++    )
++
++    def __init__(self):
++        self._counts = Counter()
++        self._lock = Lock()
++
++    def write(self, message):
++        for marker, event in self._EVENTS:
++            if marker in message:
++                with self._lock:
++                    self._counts[event] += 1
++                break
++        return len(message)
++
++    def snapshot(self):
++        with self._lock:
++            return dict(self._counts)
++
++    def flush(self):
++        pass
++
++    def close(self):
++        pass
+diff --git a/requirements-console.txt b/requirements-console.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..5e60399d5c732856e1e0cfa0e423b0a1728d0bbb
+--- /dev/null
++++ b/requirements-console.txt
+@@ -0,0 +1 @@
++ebcdic==2.0.1
+diff --git a/scripts/check-public-diff.py b/scripts/check-public-diff.py
+new file mode 100755
+index 0000000000000000000000000000000000000000..9467949356c4d63ffef7306d31940cb749178329
+--- /dev/null
++++ b/scripts/check-public-diff.py
+@@ -0,0 +1,60 @@
++#!/usr/bin/env python3
++"""Reject common private data in staged additions; never print matching text."""
++import re
++import subprocess
++import sys
++
++
++RULES = {
++    'private network address': r'\b(?:10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})\b',
++    'hardware address': r'\b(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b',
++    'device identifier': r'/dev/serial/' + r'by-id/[^\s\x22\x27]+',
++    'personal filesystem path': r'(?:/(?:home|Users)/[^/\s\x22\x27]+|[A-Z]:[\\/]Users[\\/][^\\/\s\x22\x27]+)',
++    'private key': r'-----BEGIN (?:OPENSSH |RSA |EC |DSA )?PRIVATE KEY-----',
++    'access token': r'\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:proj-)?[A-Za-z0-9_-]{20,})\b',
++    'credential assignment': r'(?i)\b(?:password|passwd|api_key|access_token|client_secret)\s*[:=]\s*[\x22\x27][^\x22\x27]{4,}[\x22\x27]',
++}
++EMAIL = re.compile(r'[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}')
++PRIVATE_NAMES = {'PI-PROJECT.md', 'PI-ACCESS.md', '.env'}
++
++
++def findings(text):
++    found = [label for label, rule in RULES.items() if re.search(rule, text)]
++    for match in EMAIL.finditer(text):
++        domain = match.group().rsplit('@', 1)[1].lower()
++        if domain not in {'example.invalid', 'example.com', 'example.org', 'example.net'}:
++            found.append('email address')
++            break
++    return found
++
++
++def main():
++    names = subprocess.check_output(
++        ['git', 'diff', '--cached', '--name-only', '-z', '--diff-filter=ACMR']
++    ).decode().split('\0')
++    failures = []
++    for name in filter(None, names):
++        if name.rsplit('/', 1)[-1] in PRIVATE_NAMES or name.startswith(('.local/', '.ssh/', '.codex/', '.venv/', 'logs/', 'captures/', 'deployment/')):
++            failures.append((name, 'private runtime file'))
++            continue
++        blob = subprocess.check_output(['git', 'show', ':' + name])
++        if b'\0' in blob:
++            failures.append((name, 'binary addition requires separate privacy review'))
++            continue
++        diff = subprocess.check_output([
++            'git', 'diff', '--cached', '--no-ext-diff', '--no-color',
++            '--unified=0', '--', name,
++        ]).decode(errors='replace')
++        additions = '\n'.join(line[1:] for line in diff.splitlines()
++                              if line.startswith('+') and not line.startswith('+++'))
++        failures.extend((name, label) for label in findings(additions))
++    for name, label in failures:
++        print(f'Privacy check: {name}: {label}; matching content withheld.', file=sys.stderr)
++    if failures:
++        return 1
++    print('Staged additions passed the public-data check.')
++    return 0
++
++
++if __name__ == '__main__':
++    raise SystemExit(main())
+diff --git a/tests/test_console_fixes.py b/tests/test_console_fixes.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d6cc9b53558f5317c58e81f24f7f110ff9e1ba37
+--- /dev/null
++++ b/tests/test_console_fixes.py
+@@ -0,0 +1,77 @@
++import importlib.util
++import json
++import io
++from pathlib import Path
++import sys
++import subprocess
++import unittest
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT))
++from console_diagnostics import PrivacyDiagnostics
++
++spec = importlib.util.spec_from_file_location('bridge', ROOT / '5250_terminal.py')
++bridge = importlib.util.module_from_spec(spec)
++spec.loader.exec_module(bridge)
++check_spec = importlib.util.spec_from_file_location('privacy_check', ROOT / 'scripts/check-public-diff.py')
++privacy_check = importlib.util.module_from_spec(check_spec)
++check_spec.loader.exec_module(privacy_check)
++
++
++class ConsoleFixes(unittest.TestCase):
++    def test_make_only_ctrl_does_not_latch(self):
++        class Sink:
++            def __init__(self): self.values = []
++            def stdin_read(self, value): self.values.append(value)
++        sink = Sink()
++        bridge.interceptors = [sink] * 7
++        terminal = bridge.VT52_to_5250(0, 'ENHANCED_US_PC', 10000, 'cp037', False, True)
++        keys = bridge.scancodeDictionaries['ENHANCED_US_PC']
++        c = next(k for k, v in keys.items() if isinstance(k, int) and v[0] == 'c')
++        x = next(k for k, v in keys.items() if isinstance(k, int) and v[0] == 'x')
++        terminal.processScanCode(0x11)
++        terminal.processScanCode(c)
++        terminal.processScanCode(x)
++        self.assertEqual(sink.values, ['\x03', 'x'])
++        self.assertFalse(terminal.isControlEnabled)
++
++    def test_original_preset_is_preserved(self):
++        self.assertEqual(bridge.scancodeDictionaries['ENHANCED_US']['CTRL_RELEASE'], [0x94])
++
++    def test_diagnostics_never_retain_input(self):
++        log = PrivacyDiagnostics()
++        marker = 'SYNTHETIC_PRIVATE_PAYLOAD'
++        log.write('COMMAND LINE: ' + marker)
++        log.write('RECEIVED SCANCODE: ' + marker)
++        log.write('ERROR, INCOMPLETE LINE: ' + marker)
++        log.write('STARTING SHELL FOR DETECTED TERMINAL: ' + marker)
++        snapshot = log.snapshot()
++        self.assertNotIn(marker, json.dumps(snapshot))
++        self.assertEqual(snapshot, {'key_event': 1, 'incomplete_frame': 1, 'shell_started': 1})
++
++    def test_diagnostics_reply_uses_requesting_control_stream(self):
++        bridge.defaultActiveTerminal = 0
++        bridge.debugLog = PrivacyDiagnostics()
++        bridge.debugLog.write('CONSOLE STARTED\n')
++        stream = io.StringIO()
++        prompt = bridge.MyPrompt(stream)
++        prompt.do_diagnostics('')
++        self.assertEqual(json.loads(stream.getvalue()), {'console_started': 1})
++
++    def test_public_check_detects_private_data(self):
++        self.assertIn('hardware address', privacy_check.findings(':'.join(['aa', 'bb', 'cc', 'dd', 'ee', 'ff'])))
++        self.assertIn('private network address', privacy_check.findings('.'.join(['10', '1', '2', '3'])))
++        self.assertIn('email address', privacy_check.findings('person@' + 'private.test'))
++        self.assertEqual(privacy_check.findings('contributors@example.invalid'), [])
++
++    def test_raw_capture_is_rejected_before_opening_devices(self):
++        result = subprocess.run([sys.executable, str(ROOT / '5250_terminal.py'), '-i'],
++                                cwd=ROOT, capture_output=True, text=True)
++        self.assertEqual(result.returncode, 2)
++        self.assertIn('Raw input/output capture is disabled for privacy', result.stderr)
++        self.assertFalse((ROOT / 'read.log').exists())
++        self.assertFalse((ROOT / 'write.log').exists())
++
++
++if __name__ == '__main__':
++    unittest.main()
