@@ -1,0 +1,386 @@
+From 7a5a4cc7a8b0038b8c74034b63a48e7c12a06b83 Mon Sep 17 00:00:00 2001
+From: 13e7h4x <28906286+13e7h4x@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 16:12:37 -0500
+Subject: [PATCH] Render bold, underline and reverse video on the 3486 without
+ replacing text
+
+---
+ 5250_terminal.py             | 81 ++++++++++++++++--------------------
+ 5250enhanced.terminfo        |  2 +
+ config/console.bashrc        |  3 +-
+ docs/DISPLAY-MODES.md        | 25 +++++++++++
+ selection.py                 | 75 ++++++++++++++++++++++++++++++++-
+ tests/test_display_styles.py | 77 ++++++++++++++++++++++++++++++++++
+ 6 files changed, 217 insertions(+), 46 deletions(-)
+ create mode 100644 tests/test_display_styles.py
+
+diff --git a/5250_terminal.py b/5250_terminal.py
+index 99ade36..882adb9 100644
+--- a/5250_terminal.py
++++ b/5250_terminal.py
+@@ -2823,31 +2823,22 @@ class VT52_to_5250():
+                 character2 = stringArray.pop(0)
+ 
+                 if character2 == 0x5B:
+-                    # ANSI sequence
+-                    if len(stringArray) == 0:
+-                        # It seems the escape sequence is incomplete and the
+-                        # rest will be received in the next string
+-                        # debugLog.write ("INCOMPLETE ANSI ESCAPE SEQUENCE\n")
+-                        self.incompleteSequence = bytearray()
+-                        self.incompleteSequence.append(0x1b)
+-                        self.incompleteSequence.append(0x5B)
+-                        continue
+-                    character2 = stringArray.pop(0)
+-                    if character2 == 0x32:
+-                        if len(stringArray) == 0:
+-                            # It seems the escape sequence is incomplete and
+-                            # the rest will be received in the next string
+-                            # debugLog.write
+-                            # ("INCOMPLETE ANSI ESCAPE SEQUENCE\n")
+-                            self.incompleteSequence = bytearray()
+-                            self.incompleteSequence.append(0x1b)
+-                            self.incompleteSequence.append(0x5B)
+-                            self.incompleteSequence.append(0x32)
+-                            continue
+-                        character3 = stringArray.pop(0)
+-                        if character3 == 0x4A:
+-                            self.ESC_E()
+-                            continue
++                    # CSI may be split across PTY reads. Retain only a
++                    # bounded prefix, and consume unsupported controls whole.
++                    end = next((i for i, c in enumerate(stringArray)
++                                if 0x40 <= c <= 0x7e), None)
++                    if end is None:
++                        if len(stringArray) <= 64:
++                            self.incompleteSequence = bytearray(b'\x1b[') + stringArray
++                        break
++                    final = stringArray[end]
++                    params = bytes(stringArray[:end])
++                    del stringArray[:end + 1]
++                    if final == ord('m') and len(params) <= 64:
++                        self.fields.sgr(params)
++                    elif final == ord('J') and params == b'2':
++                        self.ESC_E()
++                    continue
+ 
+                 if character2 == 74:
+                     self.ESC_J()
+@@ -2960,6 +2951,7 @@ class VT52_to_5250():
+ 
+         if len(stringToTxArray) > 0:
+             self.txString(stringToTxArray.decode())
++        self.paint_fields()
+         return
+ 
+     def txString(self, string):
+@@ -3088,8 +3080,12 @@ class VT52_to_5250():
+     def highlight(self, start=0, end=0):
+         # Called with display_lock held. Keep temporary attributes outside
+         # the blank map and restore both physical counters after painting.
++        self.fields.selection = (start, end)
++        self.paint_fields()
++
++    def paint_fields(self):
+         fields = self.fields
+-        wanted = fields.boundaries(start, end)
++        wanted = fields.desired()
+         if wanted == fields.markers:
+             return
+         changes = {pos: 0x40 for pos in fields.markers if pos not in wanted}
+@@ -3108,24 +3104,21 @@ class VT52_to_5250():
+ 
+     def transmitCommand(self, command, destination, data):
+         markers = self.fields.markers
+-        if markers:
+-            if command == MOVE_DATA or (command == CLEAR and any(
+-                    self.address <= p <= self.reference for p in markers)):
+-                self.highlight()
+-            elif command == WRITE_DATA_LOAD_CURSOR:
+-                # tmux may repaint text under an unchanged selection. Preserve
+-                # the attributes in blank cells until a real glyph replaces one.
+-                overlap = {1 + (p - self.address) % SIZE: code for p, code in markers.items()
+-                           if (p - self.address) % SIZE < len(data) - 1}
+-                if any(data[i] != 0x40 for i in overlap):
+-                    self.highlight()
+-                elif overlap:
+-                    wire = bytearray(data)
+-                    for i, code in overlap.items():
+-                        wire[i] = code
+-                    self.fields.write(self.address, data[1:])
+-                    self.address = self.register = (self.address + len(data) - 1) % SIZE
+-                    return self.transmitCommandOrPoll(command, destination, wire, 0)
++        if markers and command == WRITE_DATA_LOAD_CURSOR:
++            # Preserve attributes underneath a space repaint. When a glyph
++            # overwrites a boundary, forget that marker before reconciling
++            # the frame so no cleanup write can erase the new glyph.
++            wire = bytearray(data)
++            for i, code in enumerate(data[1:], 1):
++                pos = (self.address + i - 1) % SIZE
++                if pos in markers:
++                    if code == 0x40:
++                        wire[i] = markers[pos]
++                    else:
++                        del markers[pos]
++            self.fields.write(self.address, data[1:])
++            self.address = self.register = (self.address + len(data) - 1) % SIZE
++            return self.transmitCommandOrPoll(command, destination, wire, 0)
+         if command == LOAD_ADDRESS_COUNTER:
+             self.address = int.from_bytes(data, 'big')
+         elif command == LOAD_REFERENCE_COUNTER:
+diff --git a/5250enhanced.terminfo b/5250enhanced.terminfo
+index 6c38902..b7310a7 100644
+--- a/5250enhanced.terminfo
++++ b/5250enhanced.terminfo
+@@ -11,4 +11,6 @@
+     kf13=\E[1;2P, kf14=\E[1;2Q, kf15=\E[1;2R, kf16=\E[1;2S,
+     kf17=\E[15;2~, kf18=\E[17;2~, kf19=\E[18;2~, kf20=\E[19;2~,
+     kf21=\E[20;2~, kf22=\E[21;2~, kf23=\E[23;2~, kf24=\E[24;2~,
++    bold=\E[1m, rev=\E[7m, sgr0=\E[0m,
++    smso=\E[7m, rmso=\E[27m, smul=\E[4m, rmul=\E[24m,
+     use=vt52,
+diff --git a/config/console.bashrc b/config/console.bashrc
+index 3ef312a..9e70797 100644
+--- a/config/console.bashrc
++++ b/config/console.bashrc
+@@ -1,6 +1,7 @@
+ export HISTFILE=/dev/null HISTSIZE=0 HISTFILESIZE=0
+ export INPUTRC="$CONSOLE_ROOT/config/readline.inputrc"
+-PS1='F'$((13 + $(tmux display-message -pt "$TMUX_PANE" '#{window_index}')))' \w \$ '
++# Leave one blank on each side for the 3486 field attributes.
++PS1=' \[\e[1m\]F'$((13 + $(tmux display-message -pt "$TMUX_PANE" '#{window_index}')))' \w \$\[\e[0m\] '
+ export PATH="$HOME/.local/bin:$PATH"
+ if [[ -r "$CONSOLE_ROOT/.local/shell.bashrc" ]]; then
+     source "$CONSOLE_ROOT/.local/shell.bashrc"
+diff --git a/docs/DISPLAY-MODES.md b/docs/DISPLAY-MODES.md
+index 047a294..c1f3365 100644
+--- a/docs/DISPLAY-MODES.md
++++ b/docs/DISPLAY-MODES.md
+@@ -3,6 +3,31 @@
+ Research checked December 16, 2026. The user confirmed that the project
+ terminal is an IBM 3486. No display mode or converter firmware was changed.
+ 
++## Monochrome display attributes
++
++The enhanced terminfo profile carries bold, reverse video and underline through
++tmux. Bash uses high intensity for the prompt. Applications can use the usual
++SGR codes. The bridge converts these to native 5250 fields, including bright
++reverse and bright underline. Bright reverse takes precedence if all three
++styles are requested, because the corresponding combined field hides text.
++
++**IBM 3486 contrast tip.** Set the screen contrast below maximum. At maximum
++contrast, normal and high-intensity green can look identical. Lower the
++contrast until you can see the difference. Leave Extended Display set to OFF.
++
++To compare identical groups in Bash, run the following with a blank on
++either side of each group. The brighter pair swaps sides on the second line.
++
++```bash
++printf ' MMMM \033[1mMMMM\033[0m \n \033[1mMMMM\033[0m MMMM \n'
++```
++
++Each field boundary occupies a cell. The bridge uses only known blank cells
++and drops styling if a boundary would replace text. It limits each screen
++to at most 96 markers to bound serial traffic. During a selection the exact
++copy range takes priority. The bridge keeps style bits and a blank-cell map
++without storing the displayed text.
++
+ ## Findings
+ 
+ IBM documents 24 rows by 80 columns for the 3486. The 132-column capability
+diff --git a/selection.py b/selection.py
+index e5e2da9..a8f351b 100644
+--- a/selection.py
++++ b/selection.py
+@@ -1,5 +1,11 @@
+ """5250 field boundaries and tmux's half-open, history-relative selection."""
+ 
++import re
++
++# Values are the low bits of a 5250 display field, without the 0x20 base.
++BOLD, UNDERLINE, REVERSE = 2, 4, 1
++RUN = re.compile(rb'([\x01-\x07])\1*')
++
+ WIDTH, HEIGHT = 80, 24
+ SIZE = WIDTH * HEIGHT
+ 
+@@ -18,18 +24,78 @@ def visible_range(fields):
+ 
+ 
+ class Fields:
+-    """Track only known blank cells. Never read back or retain screen text."""
++    """Track blank cells and attributes only. Never read back or retain screen text."""
+ 
+     def __init__(self):
+         self.blank = bytearray(SIZE)
+         self.markers = {}
++        self.selection = (0, 0)
++        self.styles = bytearray(SIZE)
++        self.style = 0
++
++    def sgr(self, params):
++        """Translate the monochrome SGR subset advertised to tmux."""
++        parts = iter(params.split(b';'))
++        for part in parts:
++            if part and not part.isdigit():
++                continue
++            code = int(part or b'0')
++            if code == 0:
++                self.style = 0
++            elif code == 1:
++                self.style |= BOLD
++            elif code in (2, 22):
++                self.style &= ~BOLD
++            elif code == 4:
++                self.style |= UNDERLINE
++            elif code == 24:
++                self.style &= ~UNDERLINE
++            elif code == 7:
++                self.style |= REVERSE
++            elif code == 27:
++                self.style &= ~REVERSE
++            elif code in (38, 48, 58):
++                # Never interpret an RGB component as a display attribute.
++                mode = next(parts, None)
++                for _ in range({b'2': 3, b'5': 1}.get(mode, 0)):
++                    next(parts, None)
++
++    def desired(self):
++        """Use only known spaces. A copy-mode selection owns the overlay."""
++        if self.selection != (0, 0):
++            return self.boundaries(*self.selection)
++        result = {}
++        for run in RUN.finditer(self.styles):
++            start, end = run.span()
++            # Curses often pads a styled line through the right margin.
++            while start < end and self.blank[start]:
++                start += 1
++            while end > start and self.blank[end - 1]:
++                end -= 1
++            if not 0 < start < end < SIZE:
++                continue
++            if not self.blank[start - 1] or not self.blank[end]:
++                continue
++            # 0x27 hides text. Prefer bright reverse over all three bits.
++            style = self.styles[start]
++            if style == 7:
++                style = BOLD | REVERSE
++            result[end] = 0x20
++            result[start - 1] = 0x20 | style
++            # Keep pathological output from flooding the serial queue.
++            if len(result) >= 96:
++                break
++        return result
+ 
+     def write(self, pos, data):
+         for i, code in enumerate(data, pos):
+             self.blank[i % SIZE] = code == 0x40
++            self.styles[i % SIZE] = self.style
+ 
+     def clear(self, first, last):
+         if 0 <= first <= last < SIZE:
++            self.styles[first:last+1] = bytes(last - first + 1)
++            self.markers = {k: v for k, v in self.markers.items() if not first <= k <= last}
+             self.blank[first:last+1] = bytes([1]) * (last - first + 1)
+ 
+     def move(self, source, last, target):
+@@ -37,9 +103,16 @@ class Fields:
+         dest = target - (source - first)
+         length = end - first + 1
+         if 0 <= first <= end < SIZE and 0 <= dest <= SIZE - length:
++            # MOVE_DATA copies physical field bytes with the text, even for
++            # overlapping scrolls. Carry them along to avoid a full repaint.
++            moved = {dest + k - first: v for k, v in self.markers.items() if first <= k <= end}
++            self.markers = {k: v for k, v in self.markers.items() if not dest <= k < dest + length}
++            self.markers.update(moved)
++            self.styles[dest:dest+length] = self.styles[first:end+1]
+             self.blank[dest:dest+length] = self.blank[first:end+1]
+         else:
+             self.blank = bytearray(SIZE)
++            self.styles = bytearray(SIZE)
+ 
+     def boundaries(self, start, end):
+         # tmux owns the selection. Each field attribute consumes one cell
+diff --git a/tests/test_display_styles.py b/tests/test_display_styles.py
+new file mode 100644
+index 0000000..a93803f
+--- /dev/null
++++ b/tests/test_display_styles.py
+@@ -0,0 +1,77 @@
++"""Synthetic field tests. Only blank and rendition maps enter the renderer."""
++import unittest
++from unittest.mock import patch
++from test_console_fixes import bridge
++from selection import Fields
++
++
++class DisplayStyles(unittest.TestCase):
++    def setUp(self):
++        self.t = bridge.VT52_to_5250(0, 'ENHANCED_US_PC', 5000, 'cp037', False, True)
++        send = patch.object(self.t, 'transmitCommandOrPoll')
++        end = patch.object(self.t, 'endOfCommandSequence')
++        self.tx = send.start()
++        end.start()
++        self.addCleanup(send.stop)
++        self.addCleanup(end.stop)
++        self.t.ESC_E()
++        self.write = self.t.txStringWithEscapeChars
++
++    def test_split_controls_and_adjacent_fields(self):
++        for part in (' \033', '[1', 'mAB\033[0m \033[4mCD\033[24m ',
++                     '\033[7;1mEF\033[m \033[4;1mGH\033[m '):
++            self.write(part)
++        self.assertEqual(self.t.fields.markers,
++                         {0: 0x22, 3: 0x24, 6: 0x23, 9: 0x26, 12: 0x20})
++        self.assertEqual((self.t.cursorX, self.t.cursorY), (0, 13))
++        self.tx.reset_mock()
++        self.t.paint_fields()
++        self.tx.assert_not_called()
++
++    def test_no_hidden_field_or_glyph_loss(self):
++        self.write(' \033[1;4;7mAB\033[m ')
++        self.assertEqual(self.t.fields.markers, {0: 0x23, 3: 0x20})
++        self.t.ESC_Y(0, 3)
++        self.tx.reset_mock()
++        self.write('X')
++        self.assertFalse(self.t.fields.markers)
++        self.assertFalse(self.t.fields.blank[3])
++        self.assertEqual([list(c.args[2]) for c in self.tx.call_args_list
++                          if c.args[0] == bridge.WRITE_DATA_LOAD_CURSOR],
++                         [[1, 0xe7], [1, 0x40]])
++        self.write('\033[2J\033[1m' + 'X' * 80 + '\033[m')
++        self.assertFalse(self.t.fields.markers)
++
++    def test_scroll_and_copy_mode_restore(self):
++        self.t.ESC_Y(1, 0)
++        self.write(' \033[1mTEXT\033[m tail')
++        self.assertEqual(self.t.fields.markers, {80: 0x22, 85: 0x20})
++        self.t.highlight(81, 85)
++        self.assertEqual(self.t.fields.markers, {80: 0x21, 85: 0x20})
++        self.t.highlight()
++        self.assertEqual(self.t.fields.markers, {80: 0x22, 85: 0x20})
++        self.write('\033H\033M')
++        self.assertEqual(self.t.fields.markers, {0: 0x22, 5: 0x20})
++        self.write('\033H\033L')
++        self.assertEqual(self.t.fields.markers, {80: 0x22, 85: 0x20})
++        self.write('\033H\033J')
++        self.assertFalse(self.t.fields.markers)
++        self.assertFalse(any(self.t.fields.styles))
++
++    def test_full_status_and_unknown_colors(self):
++        self.t.ESC_Y(23, 0)
++        self.write('\033[38;2;1;4;7m \033[7mStatus' + ' ' * 73 + '\033[m')
++        self.assertEqual(self.t.fields.markers, {1840: 0x21, 1847: 0x20})
++        self.assertEqual(self.t.fields.styles[1840], 0)
++        self.assertFalse(self.t.fields.style)
++
++    def test_no_unsafe_field_at_partial_word_or_right_edge(self):
++        f = Fields()
++        f.clear(0, 1919)
++        f.write(0, b'\xc1')
++        f.sgr(b'1')
++        f.write(1, b'\xc2')
++        f.write(1919, b'\xc3')
++        self.assertFalse(f.desired())
++        f.write(1917, b'\xc1')
++        self.assertEqual(f.desired(), {1916: 0x22, 1918: 0x20})

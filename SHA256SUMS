@@ -5,3 +5,4 @@
 f1d8f71b8d542c5b3020e2d70a1aab1a4c742236a38c9fb4135174f023dab803  patches/0005-Read-PS-2-pointer-events-and-paint-exact-tmux-word-s.patch
 6cc7cf0d602ead270f2e4733f9c124d6a75d9d07bc1184b42d80c6925b36f88a  patches/0006-Manage-twelve-independent-Bash-screens-with-PAM-gate.patch
 cbe2d392c25c0d53a475f51abfa144ab6678583cc557ce8a7cc18dae67ed940e  patches/0007-Document-console-installation-verification-and-upstr.patch
+d8fc1cab8cd583605e037e02749b93f33b3b3a7504a0addeb260c7930f7ef2af  patches/0008-Render-bold-underline-and-reverse-video-on-the-3486-.patch
