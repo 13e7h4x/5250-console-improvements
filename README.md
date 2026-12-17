@@ -4,6 +4,8 @@ Seven Linux host patches for [Inmbolmie's 5250 USB converter](https://github.com
 
 **No Teensy reflash is needed.** Firmware, schematics, manufacturing files, board images and the base project's Git history stay upstream. This repository contains the changes, installation instructions, checksums and license notices. The [standalone Codex client](https://github.com/13e7h4x/codex-5250) is optional.
 
+Huge thanks to [@Inmbolmie](https://github.com/inmbolmie) for their effort keeping these terminals usable in the present era.
+
 ## What changes
 
 - **Display performance.** A 1,600-character transfer took about 0.81 seconds with 5 ms polling, down from 1.61 seconds at 10 ms. The timing measures command queue drain and terminal busy state. CRT scan frequency is unchanged.
